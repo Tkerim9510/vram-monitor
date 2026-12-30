@@ -2,11 +2,16 @@
 
 A small, native Windows desktop app (Rust + `eframe`/`egui` + `nvml-wrapper`) that shows total and per-process NVIDIA GPU memory, with guarded process-termination controls.
 
-It never spawns `nvidia-smi.exe`, has no console window, and uses no Electron/webview runtime. The release executable is about **4.6 MiB**.
+It never spawns `nvidia-smi.exe`, has no console window, and uses no Electron/webview runtime. The release executable is about **5.1 MiB** and statically links the C runtime, so the single `.exe` is plug-and-play.
+
+## Download
+
+Grab the latest `vram-monitor.exe` from [Releases](https://github.com/Tkerim9510/vram-monitor/releases/latest) and run it. No installer, console, or separate runtime is required (Windows 10/11 x64, an NVIDIA GPU with a recent driver, and OpenGL 3.3 support).
 
 ## Features
 
 - Compact dark window, fixed at **380 × 420** logical pixels (non-resizable), centered at launch.
+- Custom monochrome procedural app icon (rounded tile with a white bar-gauge motif, generated in Rust with no image assets) in the title bar, taskbar, and executable.
 - Header with GPU name, `used / total GiB`, percentage, and a usage bar:
   - green below 60 %
   - amber from 60 % to 85 %
@@ -82,7 +87,7 @@ Prerequisites:
 cargo build --release
 ```
 
-The executable is `target\release\vram-monitor.exe` (about 4.6 MiB). The release profile uses `opt-level = "z"`, `lto = true`, `codegen-units = 1`, and `strip = true`. The binary uses `#![windows_subsystem = "windows"]` outside test builds, so no console opens; fatal startup errors are shown in a native message box.
+The executable is `target\release\vram-monitor.exe` (about 5.1 MiB). The release profile uses `opt-level = "z"`, `lto = true`, `codegen-units = 1`, and `strip = true`. `.cargo/config.toml` builds the MSVC target with `+crt-static`, so the executable does not need the Visual C++ redistributable. `src/icon.rs` generates the 128×128 window icon as an RGBA buffer at startup and passes it to `ViewportBuilder::with_icon`; `build.rs` renders the same procedural design into a multi-resolution `.ico` in `OUT_DIR` and compiles it into the executable's resources with `rc.exe`, so Explorer and pinned taskbar shortcuts show the same icon. No image files are stored in the repository. The binary uses `#![windows_subsystem = "windows"]` outside test builds, so no console opens; fatal startup errors are shown in a native message box.
 
 Run tests and lints:
 
@@ -100,7 +105,7 @@ cargo test probe_hardware_counters -- --ignored --nocapture
 
 ## Usage
 
-1. Run `target\release\vram-monitor.exe` (or enable **Start with Windows** and sign out/in).
+1. Run the downloaded `vram-monitor.exe` or `target\release\vram-monitor.exe` (or enable **Start with Windows** and sign out/in).
 2. Watch total usage at the top; the process list updates every second and is sorted by VRAM descending.
 3. Click **Kill** on a row and confirm. Hold **Shift** while clicking to skip the dialog for ordinary processes.
 4. Use **Hogs only** to focus on known background hogs, or **Kill Background Hogs (N)** to review and terminate all of them at once.
@@ -109,29 +114,31 @@ cargo test probe_hardware_counters -- --ignored --nocapture
 
 ## Measured footprint
 
-Measured on Windows with an NVIDIA GeForce RTX 4060 Ti (WDDM), 24 logical CPUs, release build (`vram-monitor.exe`, 4.55 MiB):
+Measured on Windows with an NVIDIA GeForce RTX 4060 Ti (WDDM), 24 logical CPUs, release build (`vram-monitor.exe`, 5.1 MiB), window open and polling every second:
 
 | Metric | Result |
 | --- | --- |
-| Idle CPU, 60 s sample after warm-up (fresh instance) | **0.044 % of the whole machine** (≈ 1.1 % of one core; 0.70 s CPU over 66.2 s) |
-| Idle CPU, 30 s sample (long-running instance) | **0.046 % of the machine** (≈ 1.1 % of one core) |
-| Working Set – Private (Task Manager "Memory" style) at idle | **19.6 MiB** |
-| Total Working Set at idle, after Windows trims file-backed driver pages | **30.1 MiB** |
-| Private Bytes / commit charge at idle | about **106 MiB** |
-| Working Set right after launch + first frame | about 160 MiB until the OS trims file-backed pages |
+| Idle CPU, 66 s sample after 10 s warm-up | **0.055 % of the whole machine** (≈ 1.3 % of one core; 0.875 s CPU over 66.2 s) |
+| Working Set – Private (Task Manager "Memory" style) at normal idle | **65–66 MiB** |
+| Total Working Set at normal idle | **100–101 MiB** |
+| Private Bytes / commit charge at idle | about **96.5 MiB** |
+| Working Set right after a manual working-set trim (`EmptyWorkingSet`, e.g. Task Manager → "Trim working set") | **10–11 MiB total**, 5.5–6.5 MiB private; stays low while idle and pages back in on demand |
 | Loaded NVIDIA modules attributed to the process | `nvgpucomp64.dll` 105.7 MiB, `nvoglv64.dll` 46.6 MiB, `nvml.dll` 22.3 MiB (mapped images, largely shareable) |
-| Threads / handles at idle | 7 / ~362 |
+| Threads / handles at idle | 10–15 / ~363 |
 | Poll interval | 1000 ms |
 
-The target of roughly ≤ 25 MiB private working set is met at idle (19.6 MiB). Total working set can sit slightly above 25 MiB because the process maps the NVIDIA OpenGL driver (needed by the `eframe`/`glow` window) and `nvml.dll`; those file-backed pages are shareable and are trimmed by Windows after launch. The 1 s polling cadence (NVML queries, a PDH sample, a filtered `sysinfo` refresh, and one redraw) accounts for the roughly 1 % of a single core at idle.
+The 1 s polling cadence (NVML queries, a PDH sample, a filtered `sysinfo` refresh, and one redraw) accounts for roughly 1.3 % of a single core, or about 0.055 % of this 24-thread machine. Resident memory depends on the working-set state: at normal idle the process holds 100–101 MiB total working set (65–66 MiB private), with the rest being shareable NVIDIA driver pages. A manual working-set trim drops it to about 10–11 MiB total (5.5–6.5 MiB private), where it remains while idle and faults pages back in as needed. Private commit stays around 96.5 MiB; the app does not call `EmptyWorkingSet` on itself, so the normal-idle figures are the ones to expect after launch.
 
 ## Project layout
 
 | File | Responsibility |
 | --- | --- |
-| `src/main.rs` | Windows-subsystem entry point, fixed-size native window options, fatal error message box |
+| `src/main.rs` | Windows-subsystem entry point, fixed-size native window options, window icon setup, fatal error message box |
+| `src/icon.rs` | Dependency-free procedural monochrome icon generator (RGBA pixels for the window and the executable resource) |
 | `src/app.rs` | egui UI, styling, confirmation modal, action handling, footer/status messages |
 | `src/monitor.rs` | Polling worker, snapshot model, NVML/PDH merge, `sysinfo` lookup, formatting, hog/critical classification |
 | `src/win_gpu.rs` | DXGI NVIDIA adapter LUID lookup and PDH `GPU Process Memory` reader |
 | `src/platform.rs` | Verified process termination and Windows Run-key autostart read/write/delete |
+| `build.rs` | Renders the procedural `.ico` and embeds it into the executable resources with `rc.exe` |
+| `.cargo/config.toml` | Static MSVC C runtime for a self-contained executable |
 | `Cargo.toml` | Dependencies and size-oriented release profile |

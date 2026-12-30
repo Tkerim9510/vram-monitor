@@ -1,15 +1,25 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod app;
+mod icon;
 mod monitor;
 mod platform;
 mod win_gpu;
+
+use std::sync::Arc;
 
 use eframe::egui;
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW};
 use windows::core::PCWSTR;
 
+const WINDOW_ICON_SIZE: u32 = 128;
+
 fn main() {
+    let window_icon = egui::IconData {
+        rgba: icon::rgba(WINDOW_ICON_SIZE),
+        width: WINDOW_ICON_SIZE,
+        height: WINDOW_ICON_SIZE,
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("VRAM Monitor")
@@ -17,7 +27,8 @@ fn main() {
             .with_inner_size([380.0, 420.0])
             .with_min_inner_size([380.0, 420.0])
             .with_max_inner_size([380.0, 420.0])
-            .with_resizable(false),
+            .with_resizable(false)
+            .with_icon(Arc::new(window_icon)),
         renderer: eframe::Renderer::Glow,
         centered: true,
         ..Default::default()
