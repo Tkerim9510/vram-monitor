@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - GitHub Actions CI workflow (`.github/workflows/ci.yml`) running format, Clippy, unit tests, release build, and static CRT verification on Windows runners.
 - GitHub Actions release workflow (`.github/workflows/release.yml`) for `v*` tags, configured to produce `vram-monitor.exe`, `vram-monitor.exe.sha256`, the license files, and build provenance attestation.
+- Manual, non-publishing dry-run mode for the release workflow with artifact handoff and checksum verification, plus an opt-in attestation-only test.
 - Dual licensing under `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`).
 - Dependabot configuration for Cargo dependencies and GitHub Actions.
 - Issue templates, pull request template, `CONTRIBUTING.md`, `SECURITY.md`, and `CHANGELOG.md`.

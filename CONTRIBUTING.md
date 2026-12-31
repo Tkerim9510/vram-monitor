@@ -51,6 +51,8 @@ cargo test probe_hardware_counters -- --ignored --nocapture
 
 Releases are configured to be built and published by `.github/workflows/release.yml` from semantic-version tags on commits reachable from `main` (for example `v0.2.0`). That workflow generates `vram-monitor.exe`, a SHA-256 checksum file (`vram-monitor.exe.sha256`), the license files, and GitHub build provenance attestation. The `v0.1.0` release predates this workflow and publishes its checksum in the release notes rather than as separate assets.
 
+To exercise the workflow without publishing a release, run the **Release** workflow manually from `main` with a tag name such as `v0.2.0`. A manual run only builds the executable, uploads and downloads the temporary workflow artifact, and verifies its contents and checksum; the release job is hard-gated to tag pushes. Checking `test_attestation` also creates a real build provenance attestation for the dry-run binary using OIDC, still without publishing a release or tag.
+
 ## Licensing of contributions
 
 By submitting a contribution to this project, you agree that your contribution is made available under the project's **MIT OR Apache-2.0** licensing terms, at the recipient's option, without additional terms or conditions.
