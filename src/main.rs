@@ -1,10 +1,13 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod app;
+mod error;
+mod gpu;
 mod icon;
+mod model;
 mod monitor;
+mod nvml_backend;
 mod platform;
-mod win_gpu;
 
 use std::sync::Arc;
 

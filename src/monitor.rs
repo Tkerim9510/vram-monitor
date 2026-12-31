@@ -1,22 +1,27 @@
 //! Background GPU polling and data model shared with the UI.
 //!
-//! A single dedicated thread owns NVML, the Windows GPU counters, and the
-//! `sysinfo` process lookup. It publishes the latest snapshot through a mutex
-//! slot and wakes the UI with `Context::request_repaint`.
+//! A single dedicated thread owns DXGI discovery, PDH GPU counters, the
+//! optional NVIDIA compatibility path, and the `sysinfo` process lookup. It
+//! publishes the latest snapshot through a mutex slot and wakes the UI with
+//! `Context::request_repaint`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
-use nvml_wrapper::Device;
-use nvml_wrapper::Nvml;
 use nvml_wrapper::enums::device::UsedGpuMemory;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
 
-use crate::win_gpu::GpuCounters;
+use crate::error::{Backend, Diagnostic, DiagnosticCategory, ErrorCode};
+use crate::gpu::{self, AdapterMemoryCounters, ProcessMemoryCounters};
+use crate::model::{
+    AdapterDescriptor, AdapterLuid, AppSnapshot, DiscoveryResult, MemoryReadings, ProcessData,
+    ProcessRow, Reading, Source, UnavailableReason, Vendor, build_app_snapshot,
+};
+use crate::nvml_backend::{self, NvmlState};
 
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 pub const HOG_EXECUTABLES: [&str; 5] = [
@@ -39,63 +44,20 @@ pub const CRITICAL_EXECUTABLES: [&str; 7] = [
 const KIB: u64 = 1024;
 const MIB: u64 = KIB * 1024;
 const GIB: u64 = MIB * 1024;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProcessRow {
-    pub pid: u32,
-    pub name: String,
-    /// Effective per-process VRAM in bytes, or `None` when neither NVML nor
-    /// the Windows counters could provide a value.
-    pub vram_bytes: Option<u64>,
-    /// Process creation time as Unix seconds, used to detect PID reuse.
-    pub start_time: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PerProcessSource {
-    Nvml,
-    WindowsCounters,
-    Mixed,
-    Unavailable,
-}
-
-#[derive(Clone, Debug)]
-pub struct Snapshot {
-    pub gpu_name: Option<String>,
-    pub total_bytes: Option<u64>,
-    pub used_bytes: Option<u64>,
-    pub rows: Vec<ProcessRow>,
-    pub source: PerProcessSource,
-    /// Fatal error for the current poll (NVML unavailable, etc.).
-    pub error: Option<String>,
-    /// Non-fatal warning (partial NVML process list, counter fallback failure).
-    pub warning: Option<String>,
-}
-
-impl Snapshot {
-    fn error(gpu_name: Option<String>, error: String) -> Self {
-        Self {
-            gpu_name,
-            total_bytes: None,
-            used_bytes: None,
-            rows: Vec::new(),
-            source: PerProcessSource::Unavailable,
-            error: Some(error),
-            warning: None,
-        }
-    }
-}
+const REDISCOVER_INTERVAL: Duration = Duration::from_secs(30);
+const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
+const DXGI_ERROR_DEVICE_RESET: u32 = 0x887A_0007;
 
 /// Handle to the background polling thread.
 pub struct Monitor {
-    latest: Arc<Mutex<Option<Snapshot>>>,
+    latest: Arc<Mutex<Option<AppSnapshot>>>,
     commands: Sender<WorkerCommand>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Monitor {
     pub fn spawn(ctx: egui::Context) -> Self {
-        let latest = Arc::new(Mutex::new(None));
+        let latest = Arc::new(Mutex::new(Some(AppSnapshot::detecting())));
         let worker_latest = Arc::clone(&latest);
         let (commands, command_rx) = mpsc::channel();
 
@@ -112,7 +74,7 @@ impl Monitor {
     }
 
     /// Takes the newest snapshot, if one was published since the last call.
-    pub fn take_latest(&self) -> Option<Snapshot> {
+    pub fn take_latest(&self) -> Option<AppSnapshot> {
         self.latest.lock().ok().and_then(|mut slot| slot.take())
     }
 
@@ -151,7 +113,7 @@ enum Wake {
 
 fn worker_main(
     ctx: egui::Context,
-    latest: Arc<Mutex<Option<Snapshot>>>,
+    latest: Arc<Mutex<Option<AppSnapshot>>>,
     commands: Receiver<WorkerCommand>,
 ) {
     let mut worker = Worker::new();
@@ -193,88 +155,255 @@ fn process_pending(commands: &Receiver<WorkerCommand>) -> Option<Wake> {
     refresh.then_some(Wake::Refresh)
 }
 
-struct NvmlState {
-    nvml: Nvml,
-    gpu_name: String,
-}
-
 struct Worker {
-    nvml: Option<NvmlState>,
-    counters: Option<GpuCounters>,
-    counters_failed: bool,
+    discovery: Option<DiscoveryResult>,
+    last_discovery: Option<Instant>,
+    counters: Option<AdapterMemoryCounters>,
+    nvidia: Option<NvidiaCompat>,
+    force_rediscovery: bool,
 }
 
 impl Worker {
     fn new() -> Self {
         Self {
-            nvml: None,
+            discovery: None,
+            last_discovery: None,
             counters: None,
-            counters_failed: false,
+            nvidia: None,
+            force_rediscovery: false,
         }
     }
 
-    fn poll(&mut self) -> Snapshot {
-        if self.nvml.is_none() {
-            match init_nvml() {
-                Ok(state) => self.nvml = Some(state),
-                Err(error) => return Snapshot::error(None, error),
-            }
+    fn maybe_rediscover(&mut self) {
+        let now = Instant::now();
+        let discovery_empty = self
+            .discovery
+            .as_ref()
+            .is_none_or(|discovery| discovery.adapters.is_empty());
+        let due = self.discovery.is_none()
+            || discovery_empty
+            || self.force_rediscovery
+            || self
+                .last_discovery
+                .is_none_or(|last| now.duration_since(last) >= REDISCOVER_INTERVAL);
+        if !due {
+            return;
         }
 
-        let Some(state) = self.nvml.as_ref() else {
-            return Snapshot::error(None, "NVML state unavailable".to_string());
+        let old_primary = self.discovery.as_ref().and_then(primary_identity);
+        let new_discovery = gpu::discover_adapters();
+        let new_primary = primary_identity(&new_discovery);
+        if old_primary != new_primary {
+            self.nvidia = None;
+        } else if let Some(compat) = self.nvidia.as_mut() {
+            compat.retry_failed();
+        }
+        self.force_rediscovery = has_device_removed(&new_discovery);
+        self.counters = if new_discovery.adapters.is_empty() {
+            None
+        } else {
+            Some(AdapterMemoryCounters::new())
         };
-        let gpu_name = state.gpu_name.clone();
+        self.discovery = Some(new_discovery);
+        self.last_discovery = Some(now);
+    }
 
-        let device = match state.nvml.device_by_index(0) {
-            Ok(device) => device,
-            Err(error) => return Snapshot::error(Some(gpu_name), format!("NVML device: {error}")),
+    fn poll(&mut self) -> AppSnapshot {
+        self.maybe_rediscover();
+
+        let Some(discovery) = self.discovery.as_ref() else {
+            let diagnostic = Diagnostic::new(
+                DiagnosticCategory::Discovery,
+                "EnumAdapters1",
+                Backend::Dxgi,
+                "No supported hardware display adapters found",
+            );
+            return AppSnapshot::no_adapters(diagnostic);
         };
-        let memory = match device.memory_info() {
-            Ok(memory) => memory,
-            Err(error) => {
-                return Snapshot::error(Some(gpu_name), format!("NVML memory: {error}"));
+
+        if discovery.adapters.is_empty() {
+            let memory = MemoryReadings::unavailable(UnavailableReason::NoData, None);
+            return build_app_snapshot(discovery, &memory, |_| {
+                (
+                    ProcessData::Unavailable(UnavailableReason::NotImplemented),
+                    Vec::new(),
+                )
+            });
+        }
+
+        if self.counters.is_none() {
+            self.counters = Some(AdapterMemoryCounters::new());
+        }
+        let memory = self
+            .counters
+            .as_ref()
+            .map(AdapterMemoryCounters::read)
+            .unwrap_or_else(|| {
+                MemoryReadings::unavailable(
+                    UnavailableReason::CounterMissing,
+                    Some(Diagnostic::new(
+                        DiagnosticCategory::BackendInit,
+                        "AdapterMemoryCounters",
+                        Backend::Pdh,
+                        "GPU Adapter Memory counter reader is unavailable",
+                    )),
+                )
+            });
+
+        let known_luids: BTreeSet<AdapterLuid> = discovery
+            .adapters
+            .iter()
+            .map(|adapter| adapter.luid)
+            .chain(discovery.ignored_luids.iter().copied())
+            .collect();
+        if memory
+            .adapters
+            .keys()
+            .any(|luid| !known_luids.contains(luid))
+        {
+            self.force_rediscovery = true;
+        }
+
+        let discovery = self
+            .discovery
+            .as_ref()
+            .expect("discovery populated before snapshot build");
+        let nvidia = &mut self.nvidia;
+        build_app_snapshot(discovery, &memory, |descriptor| {
+            if descriptor.is_primary && descriptor.vendor == Vendor::Nvidia {
+                let compat = nvidia.get_or_insert_with(|| NvidiaCompat::new(descriptor.clone()));
+                compat.poll()
+            } else {
+                (
+                    ProcessData::Unavailable(UnavailableReason::NotImplemented),
+                    Vec::new(),
+                )
             }
-        };
+        })
+    }
+}
 
-        let mut warning = None;
-        let (nvml_rows, nvml_warning) = query_nvml_processes(&device);
-        if let Some(nvml_warning) = nvml_warning {
-            push_warning(&mut warning, nvml_warning);
+fn primary_identity(discovery: &DiscoveryResult) -> Option<(AdapterLuid, Vendor)> {
+    discovery
+        .adapters
+        .iter()
+        .find(|adapter| adapter.is_primary)
+        .map(|adapter| (adapter.luid, adapter.vendor))
+}
+
+fn has_device_removed(discovery: &DiscoveryResult) -> bool {
+    discovery.diagnostics.iter().any(|diagnostic| {
+        matches!(
+            diagnostic.code,
+            Some(ErrorCode::Hresult(code))
+                if code == DXGI_ERROR_DEVICE_REMOVED || code == DXGI_ERROR_DEVICE_RESET
+        )
+    })
+}
+
+/// Compatibility path that keeps verified NVIDIA per-process data available via
+/// the existing PDH LUID reader and safely loaded NVML until PR 3 replaces it.
+struct NvidiaCompat {
+    adapter: AdapterDescriptor,
+    nvml: Option<NvmlState>,
+    nvml_attempted: bool,
+    nvml_diagnostic: Option<Diagnostic>,
+    process_counters: Option<ProcessMemoryCounters>,
+    counters_attempted: bool,
+    counters_diagnostic: Option<Diagnostic>,
+}
+
+impl NvidiaCompat {
+    fn new(adapter: AdapterDescriptor) -> Self {
+        Self {
+            adapter,
+            nvml: None,
+            nvml_attempted: false,
+            nvml_diagnostic: None,
+            process_counters: None,
+            counters_attempted: false,
+            counters_diagnostic: None,
+        }
+    }
+
+    fn retry_failed(&mut self) {
+        if self.nvml.is_none() {
+            self.nvml_attempted = false;
+            self.nvml_diagnostic = None;
+        }
+        if self.process_counters.is_none() {
+            self.counters_attempted = false;
+            self.counters_diagnostic = None;
+        }
+    }
+
+    fn ensure_nvml(&mut self) {
+        if self.nvml_attempted {
+            return;
+        }
+        self.nvml_attempted = true;
+        match nvml_backend::init_nvml_for_adapter(&self.adapter) {
+            Ok(state) => self.nvml = Some(state),
+            Err(diagnostic) => {
+                self.nvml_diagnostic = Some(diagnostic.with_adapter(self.adapter.luid))
+            }
+        }
+    }
+
+    fn ensure_counters(&mut self) {
+        if self.counters_attempted {
+            return;
+        }
+        self.counters_attempted = true;
+        match ProcessMemoryCounters::new(self.adapter.luid) {
+            Ok(counters) => self.process_counters = Some(counters),
+            Err(error) => {
+                self.counters_diagnostic = Some(
+                    Diagnostic::new(
+                        DiagnosticCategory::Driver,
+                        "ProcessMemoryCounters::new",
+                        Backend::Pdh,
+                        format!("Windows GPU process counters unavailable: {error}"),
+                    )
+                    .with_adapter(self.adapter.luid)
+                    .with_retryable(true),
+                );
+            }
+        }
+    }
+
+    fn poll(&mut self) -> (ProcessData, Vec<Diagnostic>) {
+        self.ensure_nvml();
+        self.ensure_counters();
+
+        let mut diagnostics = Vec::new();
+        if let Some(diagnostic) = &self.nvml_diagnostic {
+            diagnostics.push(diagnostic.clone());
         }
 
         let mut nvml_resolved_pids = BTreeSet::new();
         let mut merged: BTreeMap<u32, Option<u64>> = BTreeMap::new();
-        for (pid, vram) in nvml_rows {
-            if vram.is_some() {
-                nvml_resolved_pids.insert(pid);
+        let mut nvml_ok = false;
+        if let Some(state) = self.nvml.as_ref() {
+            let result = query_nvml_processes(state, self.adapter.luid);
+            nvml_ok = result.any_ok;
+            diagnostics.extend(result.diagnostics);
+            for (pid, vram) in result.rows {
+                if vram.is_some() {
+                    nvml_resolved_pids.insert(pid);
+                }
+                merged.insert(pid, vram);
             }
-            merged.insert(pid, vram);
         }
 
-        // Under WDDM every NVML per-process value is unavailable, so the
-        // Windows counter fallback is used. It also runs when NVML reports no
-        // processes, so counter-only processes can still be discovered.
-        let use_counter_fallback = merged.is_empty() || merged.values().any(Option::is_none);
         let mut counter_resolved_pids = BTreeSet::new();
-
-        if use_counter_fallback {
-            if self.counters.is_none() && !self.counters_failed {
-                match GpuCounters::new() {
-                    Ok(counters) => self.counters = Some(counters),
-                    Err(error) => {
-                        self.counters_failed = true;
-                        push_warning(
-                            &mut warning,
-                            format!("Windows GPU counters unavailable: {error}"),
-                        );
-                    }
-                }
-            }
-
-            if let Some(counters) = self.counters.as_ref() {
+        let mut counters_ok = false;
+        let need_counter = merged.is_empty() || merged.values().any(Option::is_none);
+        if let Some(counters) = self.process_counters.as_ref() {
+            if need_counter {
                 match counters.read() {
                     Ok(by_pid) => {
+                        counters_ok = true;
                         for (pid, vram) in merged.iter_mut() {
                             if vram.is_none()
                                 && let Some(&bytes) = by_pid.get(pid)
@@ -290,12 +419,29 @@ impl Worker {
                             }
                         }
                     }
-                    Err(error) => push_warning(
-                        &mut warning,
-                        format!("Windows GPU counters unavailable: {error}"),
+                    Err(error) => diagnostics.push(
+                        Diagnostic::new(
+                            DiagnosticCategory::Driver,
+                            "ProcessMemoryCounters::read",
+                            Backend::Pdh,
+                            format!("Windows GPU process counters unavailable: {error}"),
+                        )
+                        .with_adapter(self.adapter.luid)
+                        .with_retryable(true),
                     ),
                 }
+            } else {
+                counters_ok = true;
             }
+        } else if let Some(diagnostic) = &self.counters_diagnostic {
+            diagnostics.push(diagnostic.clone());
+        }
+
+        if !nvml_ok && !counters_ok {
+            return (
+                ProcessData::Unavailable(UnavailableReason::CounterMissing),
+                diagnostics,
+            );
         }
 
         let current_pid = std::process::id();
@@ -319,8 +465,6 @@ impl Worker {
                     );
 
                     for pid in pids {
-                        // A lookup miss means the process exited after the GPU
-                        // lists were read; omit the stale row.
                         let Some(process) = system.process(Pid::from_u32(pid)) else {
                             continue;
                         };
@@ -330,66 +474,91 @@ impl Worker {
                         } else {
                             name
                         };
-                        let Some(&vram_bytes) = merged.get(&pid) else {
+                        let Some(vram) = merged.get(&pid) else {
                             continue;
+                        };
+                        let source = if nvml_resolved_pids.contains(&pid) {
+                            Some(Source::Nvml)
+                        } else if counter_resolved_pids.contains(&pid) {
+                            Some(Source::PdhProcessMemory)
+                        } else {
+                            None
                         };
                         rows.push(ProcessRow {
                             pid,
-                            name,
-                            vram_bytes,
-                            start_time: process.start_time(),
+                            name: Some(name),
+                            start_time: Some(process.start_time()),
+                            memory: match vram {
+                                Some(bytes) => Reading::Value(*bytes),
+                                None => Reading::Unavailable(UnavailableReason::NoData),
+                            },
+                            source,
                         });
                     }
                 }
-                Err(error) => push_warning(&mut warning, format!("Process lookup failed: {error}")),
+                Err(error) => {
+                    diagnostics.push(
+                        Diagnostic::new(
+                            DiagnosticCategory::ProcessEnumeration,
+                            "sysinfo refresh",
+                            Backend::Process,
+                            format!("Process lookup failed: {error}"),
+                        )
+                        .with_adapter(self.adapter.luid)
+                        .with_retryable(true),
+                    );
+                    return (
+                        ProcessData::Unavailable(UnavailableReason::NoData),
+                        diagnostics,
+                    );
+                }
             }
         }
 
         sort_rows(&mut rows);
-
-        let nvml_used = rows.iter().any(|row| nvml_resolved_pids.contains(&row.pid));
-        let counters_used = rows
-            .iter()
-            .any(|row| counter_resolved_pids.contains(&row.pid));
-        let source = source_from_flags(nvml_used, counters_used);
-
-        Snapshot {
-            gpu_name: Some(gpu_name),
-            total_bytes: Some(memory.total),
-            used_bytes: Some(memory.used),
-            rows,
-            source,
-            error: None,
-            warning,
-        }
+        (ProcessData::Available(rows), diagnostics)
     }
 }
 
-fn init_nvml() -> Result<NvmlState, String> {
-    let nvml = Nvml::init().map_err(|error| format!("NVML initialization failed: {error}"))?;
-    let device = nvml
-        .device_by_index(0)
-        .map_err(|error| format!("NVML device 0 unavailable: {error}"))?;
-    let gpu_name = device
-        .name()
-        .map_err(|error| format!("NVML GPU name query failed: {error}"))?;
-    // Validate that memory queries work before reporting NVML as ready.
-    device
-        .memory_info()
-        .map_err(|error| format!("NVML memory query failed: {error}"))?;
-    Ok(NvmlState { nvml, gpu_name })
+struct NvmlProcessQuery {
+    rows: BTreeMap<u32, Option<u64>>,
+    any_ok: bool,
+    diagnostics: Vec<Diagnostic>,
 }
 
-fn query_nvml_processes(device: &Device<'_>) -> (BTreeMap<u32, Option<u64>>, Option<String>) {
+fn query_nvml_processes(state: &NvmlState, adapter: AdapterLuid) -> NvmlProcessQuery {
+    let device = match state.nvml.device_by_index(state.device_index) {
+        Ok(device) => device,
+        Err(error) => {
+            return NvmlProcessQuery {
+                rows: BTreeMap::new(),
+                any_ok: false,
+                diagnostics: vec![
+                    Diagnostic::new(
+                        DiagnosticCategory::ProcessEnumeration,
+                        "nvmlDeviceGetHandleByIndex",
+                        Backend::Nvml,
+                        "NVML device handle unavailable",
+                    )
+                    .with_code(ErrorCode::nvml(error.to_string()))
+                    .with_adapter(adapter)
+                    .with_retryable(true),
+                ],
+            };
+        }
+    };
+
     let graphics = device.running_graphics_processes();
     let compute = device.running_compute_processes();
 
     let mut merged = BTreeMap::new();
-    let mut errors = Vec::new();
+    let mut diagnostics = Vec::new();
+    let mut any_ok = false;
 
     for result in [graphics, compute] {
         match result {
             Ok(processes) => {
+                any_ok = true;
                 for process in processes {
                     let bytes = match process.used_gpu_memory {
                         UsedGpuMemory::Used(bytes) => Some(bytes),
@@ -398,16 +567,25 @@ fn query_nvml_processes(device: &Device<'_>) -> (BTreeMap<u32, Option<u64>>, Opt
                     merge_memory(&mut merged, process.pid, bytes);
                 }
             }
-            Err(error) => errors.push(error.to_string()),
+            Err(error) => diagnostics.push(
+                Diagnostic::new(
+                    DiagnosticCategory::ProcessEnumeration,
+                    "NVML process list",
+                    Backend::Nvml,
+                    "NVML process list query failed",
+                )
+                .with_code(ErrorCode::nvml(error.to_string()))
+                .with_adapter(adapter)
+                .with_retryable(true),
+            ),
         }
     }
 
-    let warning = if errors.is_empty() {
-        None
-    } else {
-        Some(format!("NVML process list: {}", errors.join("; ")))
-    };
-    (merged, warning)
+    NvmlProcessQuery {
+        rows: merged,
+        any_ok,
+        diagnostics,
+    }
 }
 
 fn merge_memory(rows: &mut BTreeMap<u32, Option<u64>>, pid: u32, bytes: Option<u64>) {
@@ -423,36 +601,22 @@ fn merge_memory(rows: &mut BTreeMap<u32, Option<u64>>, pid: u32, bytes: Option<u
         .or_insert(bytes);
 }
 
-fn source_from_flags(nvml_used: bool, counters_used: bool) -> PerProcessSource {
-    match (nvml_used, counters_used) {
-        (true, true) => PerProcessSource::Mixed,
-        (true, false) => PerProcessSource::Nvml,
-        (false, true) => PerProcessSource::WindowsCounters,
-        (false, false) => PerProcessSource::Unavailable,
-    }
-}
-
-fn push_warning(slot: &mut Option<String>, message: String) {
-    match slot {
-        Some(existing) => {
-            existing.push_str("; ");
-            existing.push_str(&message);
-        }
-        None => *slot = Some(message),
-    }
-}
-
 fn sort_rows(rows: &mut [ProcessRow]) {
     rows.sort_by(|a, b| {
-        // Option ordering puts Some before None in reverse (descending) order.
-        b.vram_bytes
-            .cmp(&a.vram_bytes)
-            .then_with(|| {
-                a.name
-                    .to_ascii_lowercase()
-                    .cmp(&b.name.to_ascii_lowercase())
-            })
-            .then_with(|| a.pid.cmp(&b.pid))
+        let a_value = a.memory.value().copied();
+        let b_value = b.memory.value().copied();
+        match (a_value, b_value) {
+            (Some(a), Some(b)) => b.cmp(&a),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        }
+        .then_with(|| {
+            a.display_name()
+                .to_ascii_lowercase()
+                .cmp(&b.display_name().to_ascii_lowercase())
+        })
+        .then_with(|| a.pid.cmp(&b.pid))
     });
 }
 
@@ -508,6 +672,10 @@ pub fn format_vram_short(bytes: Option<u64>) -> String {
     }
 }
 
+pub fn format_reading_short(reading: Reading<u64>) -> String {
+    format_vram_short(reading.value().copied())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,9 +683,13 @@ mod tests {
     fn row(pid: u32, name: &str, vram: Option<u64>, start_time: u64) -> ProcessRow {
         ProcessRow {
             pid,
-            name: name.to_string(),
-            vram_bytes: vram,
-            start_time,
+            name: Some(name.to_string()),
+            start_time: Some(start_time),
+            memory: match vram {
+                Some(bytes) => Reading::Value(bytes),
+                None => Reading::Unavailable(UnavailableReason::NoData),
+            },
+            source: None,
         }
     }
 
@@ -556,7 +728,7 @@ mod tests {
             row(2, "chrome.exe", Some(400), 0),
             row(9, "Discord.exe", Some(900), 0),
             row(1, "alpha.exe", Some(400), 0),
-            row(3, "beta.exe", None, 0),
+            row(3, "beta.exe", Some(0), 0),
         ];
         sort_rows(&mut rows);
         let order: Vec<u32> = rows.iter().map(|row| row.pid).collect();
@@ -582,7 +754,11 @@ mod tests {
     fn formats_usage_and_process_vram() {
         assert_eq!(format_usage(3 * GIB, 8 * GIB), "3.0 / 8.0 GiB");
         assert_eq!(format_vram_short(None), "N/A");
-        assert_eq!(format_vram_short(Some(0)), "0 MiB");
+        assert_eq!(
+            format_reading_short(Reading::Unavailable(UnavailableReason::NoData)),
+            "N/A"
+        );
+        assert_eq!(format_reading_short(Reading::Value(0)), "0 MiB");
         assert_eq!(format_vram_short(Some(512 * KIB)), "0.5 MiB");
         assert_eq!(format_vram_short(Some(412 * MIB)), "412 MiB");
         assert_eq!(format_vram_short(Some(GIB)), "1.00 GiB");
@@ -594,19 +770,5 @@ mod tests {
         assert_eq!(usage_ratio(10, 0), 0.0);
         assert_eq!(usage_ratio(1, 2), 0.5);
         assert_eq!(usage_ratio(20, 10), 1.0);
-    }
-
-    #[test]
-    fn labels_per_process_source() {
-        assert_eq!(source_from_flags(true, false), PerProcessSource::Nvml);
-        assert_eq!(
-            source_from_flags(false, true),
-            PerProcessSource::WindowsCounters
-        );
-        assert_eq!(source_from_flags(true, true), PerProcessSource::Mixed);
-        assert_eq!(
-            source_from_flags(false, false),
-            PerProcessSource::Unavailable
-        );
     }
 }
