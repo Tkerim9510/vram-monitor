@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - Rewrote `README.md` to clarify positioning, privacy/network behavior, NVML/WDDM fallback details, limitations, and troubleshooting.
+- Hardened GitHub Actions workflows with full-commit SHA action pins, explicit Rust toolchain selection, least-privilege release jobs, release tag validation, and environment-variable handling for tag names.
 
 ## [0.1.0] - 2026-12-30
 

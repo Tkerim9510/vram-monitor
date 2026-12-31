@@ -49,7 +49,7 @@ cargo test probe_hardware_counters -- --ignored --nocapture
 
 ## Release process
 
-Releases from `v*` tags are configured to be built and published by `.github/workflows/release.yml`. That workflow generates `vram-monitor.exe`, a SHA-256 checksum file (`vram-monitor.exe.sha256`), the license files, and GitHub build provenance attestation. The `v0.1.0` release predates this workflow and publishes its checksum in the release notes rather than as separate assets.
+Releases are configured to be built and published by `.github/workflows/release.yml` from semantic-version tags on commits reachable from `main` (for example `v0.2.0`). That workflow generates `vram-monitor.exe`, a SHA-256 checksum file (`vram-monitor.exe.sha256`), the license files, and GitHub build provenance attestation. The `v0.1.0` release predates this workflow and publishes its checksum in the release notes rather than as separate assets.
 
 ## Licensing of contributions
 

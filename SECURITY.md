@@ -10,9 +10,9 @@ Security fixes are applied to the latest release on `main`.
 
 ## Reporting a vulnerability
 
-Please **do not** open a public GitHub issue for security vulnerabilities.
+Please **do not** open a public GitHub issue that includes vulnerability details.
 
-Instead, report vulnerabilities privately using GitHub's **Private Vulnerability Reporting** feature on this repository (**Security → Report a vulnerability**). If private reporting is not enabled yet, open a minimal public issue asking for a private contact channel without posting exploit details.
+Use GitHub's **Private Vulnerability Reporting** feature when it is available on this repository (**Security → Report a vulnerability**). If that button is not shown, GitHub Private Vulnerability Reporting is not enabled yet; open a minimal public issue asking for a private contact channel without posting exploit details.
 
 When reporting, include:
 

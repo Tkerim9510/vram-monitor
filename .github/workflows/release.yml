@@ -12,23 +12,43 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  release:
-    name: Build and Publish Release
+  build:
+    name: Build and Verify Release
     runs-on: windows-latest
+    timeout-minutes: 45
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
-      artifact-metadata: write
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate release tag
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+([-.][0-9A-Za-z.-]+)?$') {
+            throw "Release tag must be a semantic version such as v0.2.0 (got '$($env:RELEASE_TAG)')"
+          }
+          git fetch --no-tags origin main
+          if ($LASTEXITCODE -ne 0) {
+            throw "Unable to fetch main to validate release tag"
+          }
+          git merge-base --is-ancestor $env:GITHUB_SHA FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) {
+            throw "Release tag $($env:RELEASE_TAG) must point to a commit reachable from main"
+          }
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Run unit tests
         run: cargo test --locked
@@ -71,21 +91,18 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item $exe "dist\vram-monitor.exe" -Force
+          Copy-Item "LICENSE-MIT", "LICENSE-APACHE" -Destination dist -Force
           $hash = (Get-FileHash "dist\vram-monitor.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  vram-monitor.exe" | Out-File -FilePath "dist\vram-monitor.exe.sha256" -Encoding ascii -NoNewline
           Write-Host "SHA-256: $hash"
           "SHA256=$hash" >> $env:GITHUB_ENV
 
-      - name: Attest build provenance
-        uses: actions/attest@v4
-        with:
-          subject-path: dist/vram-monitor.exe
-
       - name: Extract changelog notes for tag
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          $tag = "${{ github.ref_name }}"
-          $version = $tag.TrimStart("v")
+          $version = $env:RELEASE_TAG.TrimStart("v")
           $notesPath = "dist\release-notes.md"
           $section = ""
 
@@ -107,8 +124,66 @@ jobs:
             "$header$footer" | Set-Content -Path $notesPath -Encoding utf8
           }
 
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist
+          path: dist
+          if-no-files-found: error
+          retention-days: 1
+
+  attest:
+    name: Attest Build Provenance
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/vram-monitor.exe
+
+  release:
+    name: Publish GitHub Release
+    needs: [build, attest]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-release-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Verify release artifact checksum
+        shell: pwsh
+        run: |
+          $checksumLine = (Get-Content "dist\vram-monitor.exe.sha256" -Raw).Trim()
+          $expected = ($checksumLine -split '\s+')[0].ToLowerInvariant()
+          $actual = (Get-FileHash "dist\vram-monitor.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            throw "Release artifact checksum mismatch"
+          }
+          Write-Host "Verified SHA-256: $actual"
+
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           name: "VRAM Monitor ${{ github.ref_name }}"
           body_path: dist/release-notes.md
@@ -116,5 +191,5 @@ jobs:
           files: |
             dist/vram-monitor.exe
             dist/vram-monitor.exe.sha256
-            LICENSE-MIT
-            LICENSE-APACHE
+            dist/LICENSE-MIT
+            dist/LICENSE-APACHE
