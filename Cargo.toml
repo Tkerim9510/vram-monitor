@@ -1,10 +1,11 @@
 [package]
 name = "vram-monitor"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.95"
 description = "Ultra-lightweight native NVIDIA VRAM monitor"
 license = "MIT OR Apache-2.0"
+authors = ["Tkerim9510"]
 publish = false
 
 [dependencies]

@@ -13,6 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGRO
 use windows::core::PCWSTR;
 
 const WINDOW_ICON_SIZE: u32 = 128;
+const APP_TITLE: &str = concat!("VRAM Monitor v", env!("CARGO_PKG_VERSION"));
 
 fn main() {
     let window_icon = egui::IconData {
@@ -22,7 +23,7 @@ fn main() {
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("VRAM Monitor")
+            .with_title(APP_TITLE)
             .with_app_id("vram-monitor")
             .with_inner_size([380.0, 420.0])
             .with_min_inner_size([380.0, 420.0])
@@ -35,7 +36,7 @@ fn main() {
     };
 
     if let Err(error) = eframe::run_native(
-        "VRAM Monitor",
+        APP_TITLE,
         options,
         Box::new(|cc| Ok(Box::new(app::VramApp::new(cc)))),
     ) {
@@ -47,10 +48,7 @@ fn main() {
 
 fn show_fatal_error(message: &str) {
     let text: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
-    let caption: Vec<u16> = "VRAM Monitor"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let caption: Vec<u16> = APP_TITLE.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         MessageBoxW(
             None,

@@ -32,6 +32,9 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      - name: Report Rust toolchain
+        run: rustc --version
+
       - name: Check formatting
         run: cargo fmt --check
 
@@ -77,6 +80,32 @@ jobs:
           if ($crt) {
             throw "Dynamic CRT imports found (expected +crt-static): $($crt -join ', ')"
           }
+
+      - name: Verify Windows version metadata
+        shell: pwsh
+        run: |
+          $exe = "target\release\vram-monitor.exe"
+          $manifest = Get-Content "Cargo.toml" -Raw
+          $packageBlock = [regex]::Match($manifest, '(?ms)^\[package\]\s*\r?\n(.*?)(?=^\[|\z)')
+          if (-not $packageBlock.Success) {
+            throw "Unable to locate [package] in Cargo.toml"
+          }
+          $versionMatch = [regex]::Match($packageBlock.Groups[1].Value, '(?m)^version\s*=\s*"([^"]+)"\s*(?:#.*)?$')
+          if (-not $versionMatch.Success) {
+            throw "Unable to read [package].version from Cargo.toml"
+          }
+          $expectedVersion = $versionMatch.Groups[1].Value
+          $versionInfo = (Get-Item $exe).VersionInfo
+          if ($versionInfo.FileVersion -cne $expectedVersion -or $versionInfo.ProductVersion -cne $expectedVersion) {
+            throw "Executable version metadata mismatch: FileVersion='$($versionInfo.FileVersion)', ProductVersion='$($versionInfo.ProductVersion)', expected '$expectedVersion'"
+          }
+          if ($versionInfo.ProductName -ne "VRAM Monitor") {
+            throw "Executable ProductName is '$($versionInfo.ProductName)', expected 'VRAM Monitor'"
+          }
+          if ([string]::IsNullOrWhiteSpace($versionInfo.LegalCopyright)) {
+            throw "Executable is missing LegalCopyright metadata"
+          }
+          Write-Host "Version metadata: FileVersion=$($versionInfo.FileVersion), ProductVersion=$($versionInfo.ProductVersion), ProductName=$($versionInfo.ProductName)"
 
       - name: Verify Cargo.lock is unchanged
         shell: pwsh

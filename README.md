@@ -12,19 +12,36 @@ VRAM Monitor shows total and per-process NVIDIA GPU memory with guarded process-
 
 Download the latest `vram-monitor.exe` from [Releases](https://github.com/Tkerim9510/vram-monitor/releases/latest) and run it directly.
 
-- Current release: **`v0.1.0`** (`5,332,480` bytes / 5.09 MiB)
-- SHA-256: `99A29D675CB7DEAC4752C105193C0E4176107EBBEEDC42B349583D089B6DF398`
+Releases built by the release workflow publish these assets:
+
+- `vram-monitor.exe` — Windows 10/11 x64, single-file portable executable.
+- `vram-monitor.exe.sha256` — separate SHA-256 checksum file for the executable.
+- `LICENSE-MIT` and `LICENSE-APACHE` — license texts.
+
+Verify the downloaded executable against the separate checksum asset:
 
 ```powershell
 Get-FileHash .\vram-monitor.exe -Algorithm SHA256
+Get-Content .\vram-monitor.exe.sha256
 ```
 
-> **SmartScreen notice:** Release binaries are currently unsigned, so Windows SmartScreen may show an unknown-publisher warning (**More info → Run anyway**). The `v0.1.0` release publishes its SHA-256 in the release notes (and above) and has no separate `.sha256` asset or GitHub build provenance attestation. Future releases from `.github/workflows/release.yml` are configured to attach both; provenance attestation verifies the build came from this repository's workflow, not publisher identity.
+The SHA-256 printed by `Get-FileHash` must match the first value in the checksum file; the file uses the standard `<sha256>  vram-monitor.exe` format. The application version is shown in the window title and embedded in the executable's Windows version metadata.
+
+> **SmartScreen notice:** Release binaries are unsigned, so Windows SmartScreen may show an unknown-publisher warning (**More info → Run anyway**). Build provenance attestation verifies that the executable was built by this repository's GitHub Actions workflow, not publisher identity.
+
+Provenance attestations are stored in GitHub's attestation store, not published as a downloadable release asset, and they cover only `vram-monitor.exe`. Verify a downloaded executable with the GitHub CLI:
+
+```powershell
+gh attestation verify .\vram-monitor.exe --repo Tkerim9510/vram-monitor
+```
+
+The older `v0.1.0` release predates the checksum, license assets, and release-workflow attestation; its SHA-256 is documented in its release notes.
 
 ## Key features
 
 - Fixed **380 × 420** logical-pixel dark window (non-resizable), centered at launch.
 - Procedural monochrome bar-gauge icon generated directly in Rust (`src/icon.rs`) for the window, taskbar, and executable resources—no external image files.
+- Application version shown in the window title and embedded with product name and copyright in the executable's Windows version metadata.
 - Header showing GPU name, `used / total GiB`, percentage, and a color-coded usage bar (green `< 60%`, amber `60–85%`, red `> 85%`).
 - Per-process dedicated VRAM list sorted descending, with `N/A` entries placed last.
 - Hover a truncated row for the full executable name and PID; hover the footer for data-source or error details.
@@ -138,7 +155,7 @@ These figures reflect the single measured system above and are not comparative c
 
 Prerequisites:
 
-- Rust stable with the MSVC toolchain (MSRV `1.95`, edition `2024`; `v0.1.0` was built with Rust `1.101.0`).
+- Rust stable with the MSVC toolchain (MSRV `1.95`, edition `2024`; each release's generated notes record the compiler version used).
 - Visual Studio 2022 Build Tools with the "Desktop development with C++" workload (MSVC linker, Windows SDK, and `rc.exe`).
 - A recent NVIDIA display driver (NVML).
 
@@ -166,13 +183,13 @@ cargo test probe_hardware_counters -- --ignored --nocapture
 
 | Path | Responsibility |
 | --- | --- |
-| `src/main.rs` | Windows-subsystem entry point, fixed-size window options, icon setup, fatal error dialog |
+| `src/main.rs` | Windows-subsystem entry point, versioned window title, fixed-size window options, icon setup, fatal error dialog |
 | `src/icon.rs` | Procedural monochrome icon generator (RGBA pixels for window and `.ico` resource) |
 | `src/app.rs` | `egui` UI, styling, confirmation modal, kill/toggle actions, footer status |
 | `src/monitor.rs` | Background polling thread, snapshot model, NVML/PDH merge, `sysinfo` lookup, classification |
 | `src/win_gpu.rs` | DXGI NVIDIA adapter LUID lookup and PDH `GPU Process Memory` reader |
 | `src/platform.rs` | PID + creation-time verified termination and `HKCU\...\Run` autostart helper |
-| `build.rs` | Renders the procedural `.ico` into `OUT_DIR` and compiles it with `rc.exe` |
+| `build.rs` | Renders the procedural `.ico`, generates Windows `VERSIONINFO` from Cargo metadata, and compiles both with `rc.exe` |
 | `.cargo/config.toml` | Static MSVC C runtime linkage |
 | `Cargo.toml` | Dependencies and size-oriented release profile |
 

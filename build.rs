@@ -7,10 +7,23 @@ use std::path::PathBuf;
 use std::process::Command;
 
 const ICO_SIZES: [u32; 9] = [16, 20, 24, 32, 40, 48, 64, 128, 256];
+const PRODUCT_NAME: &str = "VRAM Monitor";
+const COPYRIGHT_YEAR: &str = "2026";
 
 fn main() {
     println!("cargo:rerun-if-changed=src/icon.rs");
     println!("cargo:rerun-if-changed=build.rs");
+    for variable in [
+        "CARGO_PKG_NAME",
+        "CARGO_PKG_VERSION",
+        "CARGO_PKG_VERSION_MAJOR",
+        "CARGO_PKG_VERSION_MINOR",
+        "CARGO_PKG_VERSION_PATCH",
+        "CARGO_PKG_VERSION_PRE",
+        "CARGO_PKG_AUTHORS",
+    ] {
+        println!("cargo:rerun-if-env-changed={variable}");
+    }
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
         || env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
@@ -21,26 +34,98 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
 
     // Render the same procedural icon used for the window into a multi-resolution
-    // .ico and compile it into the executable's resources, so Explorer, shortcuts
-    // and the taskbar show it even before the window exists. No image files are
-    // stored in the repository.
+    // .ico, combine it with Windows VERSIONINFO metadata generated from Cargo
+    // package metadata, and compile both into the executable's resources. No
+    // binary image files or generated resource scripts are stored in the repository.
     let ico = build_ico();
     fs::write(out_dir.join("icon.ico"), ico).expect("write generated icon.ico");
-    fs::write(out_dir.join("icon.rc"), "1 ICON \"icon.ico\"\n").expect("write icon.rc");
+    fs::write(out_dir.join("app.rc"), build_resource_script()).expect("write generated app.rc");
 
     let rc = find_rc()
         .expect("rc.exe not found; install the Windows SDK or set the RC environment variable");
     let status = Command::new(&rc)
         .current_dir(&out_dir)
-        .args(["/nologo", "/fo", "icon.res", "icon.rc"])
+        .args(["/nologo", "/fo", "app.res", "app.rc"])
         .status()
         .expect("run rc.exe");
     assert!(status.success(), "rc.exe failed with {status}");
 
-    println!(
-        "cargo:rustc-link-arg={}",
-        out_dir.join("icon.res").display()
-    );
+    println!("cargo:rustc-link-arg={}", out_dir.join("app.res").display());
+}
+
+fn build_resource_script() -> String {
+    let package_name = env::var("CARGO_PKG_NAME").expect("CARGO_PKG_NAME");
+    let version = env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION");
+    let major = version_component("CARGO_PKG_VERSION_MAJOR");
+    let minor = version_component("CARGO_PKG_VERSION_MINOR");
+    let patch = version_component("CARGO_PKG_VERSION_PATCH");
+    let prerelease = env::var("CARGO_PKG_VERSION_PRE").unwrap_or_default();
+    let authors = env::var("CARGO_PKG_AUTHORS").expect("CARGO_PKG_AUTHORS");
+    let author = authors
+        .split(':')
+        .next()
+        .map(str::trim)
+        .filter(|author| !author.is_empty())
+        .expect("set package.authors in Cargo.toml for Windows version metadata");
+
+    let file_flags = if prerelease.trim().is_empty() {
+        "0x0L"
+    } else {
+        "0x1L"
+    };
+    let rc_product_name = rc_string(PRODUCT_NAME);
+    let rc_version = rc_string(&version);
+    let rc_author = rc_string(author);
+    let rc_copyright = rc_string(&format!("Copyright (c) {COPYRIGHT_YEAR} {author}"));
+    let rc_internal_name = rc_string(&package_name);
+    let rc_original_filename = rc_string(&format!("{package_name}.exe"));
+
+    format!(
+        r#"1 ICON "icon.ico"
+
+1 VERSIONINFO
+FILEVERSION {major},{minor},{patch},0
+PRODUCTVERSION {major},{minor},{patch},0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS {file_flags}
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "{rc_author}"
+            VALUE "FileDescription", "{rc_product_name}"
+            VALUE "FileVersion", "{rc_version}"
+            VALUE "InternalName", "{rc_internal_name}"
+            VALUE "LegalCopyright", "{rc_copyright}"
+            VALUE "OriginalFilename", "{rc_original_filename}"
+            VALUE "ProductName", "{rc_product_name}"
+            VALUE "ProductVersion", "{rc_version}"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
+"#
+    )
+}
+
+fn version_component(name: &str) -> u16 {
+    let raw = env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+    raw.parse::<u16>()
+        .unwrap_or_else(|_| panic!("{name}={raw} is not a 16-bit Windows version component"))
+}
+
+fn rc_string(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace(['\r', '\n'], " ")
 }
 
 fn build_ico() -> Vec<u8> {

@@ -6,18 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-31
+
 ### Added
 
 - GitHub Actions CI workflow (`.github/workflows/ci.yml`) running format, Clippy, unit tests, release build, and static CRT verification on Windows runners.
-- GitHub Actions release workflow (`.github/workflows/release.yml`) for `v*` tags, configured to produce `vram-monitor.exe`, `vram-monitor.exe.sha256`, the license files, and build provenance attestation.
+- GitHub Actions release workflow (`.github/workflows/release.yml`) for `v*` tags, configured to produce `vram-monitor.exe`, a separate `vram-monitor.exe.sha256` checksum file, the license files, and build provenance attestation for the executable in GitHub's attestation store.
 - Manual, non-publishing dry-run mode for the release workflow with artifact handoff and checksum verification, plus an opt-in attestation-only test.
+- Windows `VERSIONINFO` resource generated from Cargo package metadata (file and product version, product name, company, and copyright), plus the application version in the window title.
+- Release guards that enforce strict semantic-version tags, require the tag version to match `Cargo.toml`, reject missing or empty changelog release notes, run formatting and Clippy checks, validate executable version metadata, and record the Rust compiler version in release notes.
 - Dual licensing under `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`).
 - Dependabot configuration for Cargo dependencies and GitHub Actions.
 - Issue templates, pull request template, `CONTRIBUTING.md`, `SECURITY.md`, and `CHANGELOG.md`.
+- Release checklist and provenance-verification instructions in the contributor and security documentation.
 
 ### Changed
 
-- Rewrote `README.md` to clarify positioning, privacy/network behavior, NVML/WDDM fallback details, limitations, and troubleshooting.
+- Rewrote `README.md` to clarify positioning, privacy/network behavior, NVML/WDDM fallback details, limitations, troubleshooting, separate checksum assets, and attestation storage and scope.
+- Removed build-specific binary size and SHA-256 values from `README.md`; release checksums are now documented as separate release assets.
 - Hardened GitHub Actions workflows with full-commit SHA action pins, explicit Rust toolchain selection, least-privilege release jobs, release tag validation, and environment-variable handling for tag names.
 
 ## [0.1.0] - 2026-12-30

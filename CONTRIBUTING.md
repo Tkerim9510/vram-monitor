@@ -49,9 +49,24 @@ cargo test probe_hardware_counters -- --ignored --nocapture
 
 ## Release process
 
-Releases are configured to be built and published by `.github/workflows/release.yml` from semantic-version tags on commits reachable from `main` (for example `v0.2.0`). That workflow generates `vram-monitor.exe`, a SHA-256 checksum file (`vram-monitor.exe.sha256`), the license files, and GitHub build provenance attestation. The `v0.1.0` release predates this workflow and publishes its checksum in the release notes rather than as separate assets.
+Releases are built and published by `.github/workflows/release.yml` from `vX.Y.Z` tags whose version exactly matches `[package].version` in `Cargo.toml` and whose commit is reachable from `main`. The workflow validates the tag as strict SemVer, checks the version against `Cargo.toml`, requires a non-empty `CHANGELOG.md` release section, and runs formatting, Clippy, unit tests, a locked release build, static CRT verification, and Windows version-resource verification. It publishes `vram-monitor.exe`, a separate `vram-monitor.exe.sha256` checksum file, `LICENSE-MIT`, and `LICENSE-APACHE`. Build provenance attestation for `vram-monitor.exe` is stored in GitHub's attestation store rather than as a release asset; verify a downloaded executable with:
 
-To exercise the workflow without publishing a release, run the **Release** workflow manually from `main` with a tag name such as `v0.2.0`. A manual run only builds the executable, uploads and downloads the temporary workflow artifact, and verifies its contents and checksum; the release job is hard-gated to tag pushes. Checking `test_attestation` also creates a real build provenance attestation for the dry-run binary using OIDC, still without publishing a release or tag.
+```powershell
+gh attestation verify .\vram-monitor.exe --repo Tkerim9510/vram-monitor
+```
+
+The `v0.1.0` release predates this workflow and publishes its checksum in its release notes rather than as separate assets.
+
+Before tagging a release:
+
+1. Update `version` in `Cargo.toml` and refresh `Cargo.lock` so `cargo build --release --locked` succeeds.
+2. Move the relevant `CHANGELOG.md` entries into a dated `## [X.Y.Z] - YYYY-MM-DD` section; the section must not be empty.
+3. Update version and release references in `README.md` and other documentation without hardcoding a binary hash that can only be known after the release build.
+4. Run the local checks listed above.
+5. Run the **Release** workflow manually from `main` with `tag` set to the exact version tag (for example `v0.1.1`) and optionally enable `test_attestation`. A manual run builds and verifies temporary workflow artifacts; the release job is hard-gated to tag pushes.
+6. Push the tag; the workflow publishes the GitHub Release.
+
+Checking `test_attestation` creates a real build provenance attestation for the dry-run binary using OIDC, still without publishing a release or tag.
 
 ## Licensing of contributions
 
