@@ -1,116 +1,121 @@
 # VRAM Monitor
 
-A small, native Windows desktop app (Rust + `eframe`/`egui` + `nvml-wrapper`) that shows total and per-process NVIDIA GPU memory, with guarded process-termination controls.
+**A lightweight, native Windows VRAM monitor built entirely in Rust.**
 
-It never spawns `nvidia-smi.exe`, has no console window, and uses no Electron/webview runtime. The release executable is about **5.1 MiB** and statically links the C runtime, so the single `.exe` is plug-and-play.
+*Small footprint. Full visibility.*
+
+[![Latest Release](https://img.shields.io/github/v/release/Tkerim9510/vram-monitor)](https://github.com/Tkerim9510/vram-monitor/releases/latest)
+
+VRAM Monitor shows total and per-process NVIDIA GPU memory with guarded process-termination controls. It compiles to a single portable Windows executable (~5.1 MiB) with no installer, no console window, no Electron/WebView/.NET/Python runtime, no `nvidia-smi.exe` subprocess, and no telemetry or network activity.
 
 ## Download
 
-Grab the latest `vram-monitor.exe` from [Releases](https://github.com/Tkerim9510/vram-monitor/releases/latest) and run it. No installer, console, or separate runtime is required (Windows 10/11 x64, an NVIDIA GPU with a recent driver, and OpenGL 3.3 support).
+Download the latest `vram-monitor.exe` from [Releases](https://github.com/Tkerim9510/vram-monitor/releases/latest) and run it directly.
 
-## Features
+- Current release: **`v0.1.0`** (`5,332,480` bytes / 5.09 MiB)
+- SHA-256: `99A29D675CB7DEAC4752C105193C0E4176107EBBEEDC42B349583D089B6DF398`
 
-- Compact dark window, fixed at **380 × 420** logical pixels (non-resizable), centered at launch.
-- Custom monochrome procedural app icon (rounded tile with a white bar-gauge motif, generated in Rust with no image assets) in the title bar, taskbar, and executable.
-- Header with GPU name, `used / total GiB`, percentage, and a usage bar:
-  - green below 60 %
-  - amber from 60 % to 85 %
-  - red above 85 %
-- Per-process VRAM list, sorted by VRAM descending. Rows with no readable value come last.
-- Hover a truncated name for the full name and PID; hover the footer for data-source/status details.
-- **Always on top** toggle (native topmost window level).
-- **Start with Windows** toggle backed by `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (value `VramMonitor`, quoted executable path). The checkbox state is read back from the registry at startup, so it reflects the real system state.
-- **Kill** button on every row:
-  - Opens a confirmation dialog by default.
-  - **Shift+Click** skips the dialog for ordinary processes only.
-  - Critical Windows processes always require confirmation and show an additional red warning.
-- **Kill Background Hogs (N)** button with a confirmation dialog listing every target, its PID, and its VRAM (plus total VRAM). Targets are processes whose executable name is one of:
-  `chrome.exe`, `msedge.exe`, `discord.exe`, `steamwebhelper.exe`, `spotify.exe`.
-- **Hogs only** filter shows just those background-hog processes. Hog rows are highlighted in amber with a `•` marker.
-- Footer status line reports successes, failures, partial batch failures, and access-denied hints. Hover for details.
+```powershell
+Get-FileHash .\vram-monitor.exe -Algorithm SHA256
+```
 
-## Safety and termination behavior
+> **SmartScreen notice:** Release binaries are currently unsigned, so Windows SmartScreen may show an unknown-publisher warning (**More info → Run anyway**). The `v0.1.0` release publishes its SHA-256 in the release notes (and above) and has no separate `.sha256` asset or GitHub build provenance attestation. Future releases from `.github/workflows/release.yml` are configured to attach both; provenance attestation verifies the build came from this repository's workflow, not publisher identity.
 
-Termination is forceful (`TerminateProcess`), not a graceful close, so unsaved work in the target is lost.
+## Key features
 
-Before terminating, the app verifies that the PID still belongs to the process that was observed in the snapshot:
+- Fixed **380 × 420** logical-pixel dark window (non-resizable), centered at launch.
+- Procedural monochrome bar-gauge icon generated directly in Rust (`src/icon.rs`) for the window, taskbar, and executable resources—no external image files.
+- Header showing GPU name, `used / total GiB`, percentage, and a color-coded usage bar (green `< 60%`, amber `60–85%`, red `> 85%`).
+- Per-process dedicated VRAM list sorted descending, with `N/A` entries placed last.
+- Hover a truncated row for the full executable name and PID; hover the footer for data-source or error details.
+- **Kill** button per row with a confirmation dialog (`Shift+Click` skips confirmation for ordinary processes only).
+- **Hogs only** filter and **Kill Background Hogs (N)** batch action targeting `chrome.exe`, `msedge.exe`, `discord.exe`, `steamwebhelper.exe`, and `spotify.exe`.
+- **Always on top** session toggle (not persisted).
+- **Start with Windows** toggle backed by `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (value `VramMonitor`, quoted executable path).
 
-1. PIDs `0`, `4`, and the monitor's own PID are always refused.
+## System requirements
+
+- Windows 10 or Windows 11 (x64) with an active desktop session.
+- An NVIDIA GPU with a recent NVIDIA display driver (NVML).
+- An OpenGL 3.3-capable graphics driver (the UI uses `eframe` with the `glow` renderer).
+- No Visual C++ Redistributable required (the MSVC C runtime is statically linked).
+
+## Installation and usage
+
+1. Download `vram-monitor.exe` (or build it from source) and place it anywhere you like.
+2. Double-click to run—no installer or console window is opened.
+3. Review total GPU memory at the top and per-process VRAM below (updates every second).
+4. Click **Kill** on a row and confirm. Hold **Shift** while clicking to skip confirmation for ordinary processes.
+5. Toggle **Hogs only** to show only the five tracked background-hog executables, or click **Kill Background Hogs (N)** to review and terminate them together.
+6. Toggle **Always on top** (current session only) or **Start with Windows** (persisted in your per-user `Run` key).
+7. Close the window to exit cleanly and stop the polling thread.
+
+## Privacy and transparency
+
+- **What it reads:** GPU name, total/used VRAM, running GPU process PIDs and memory usage, process executable names and start times (only for PIDs returned by GPU queries), and its own `HKCU\...\Run\VramMonitor` value.
+- **What it does not collect:** No telemetry, no analytics, no crash reports, no logging to disk, and no configuration files.
+- **Network connections:** None. The application does not make any network requests or check for updates automatically.
+- **Privileges:** Runs as the current user with no elevation prompt and no background service.
+
+## Safety and process termination behavior
+
+Termination is forceful (`TerminateProcess`), not a graceful close—unsaved work in the terminated application is lost.
+
+Before terminating, `terminate_verified` checks that the PID still refers to the same process observed in the snapshot:
+
+1. PID `0`, PID `4`, and VRAM Monitor's own PID are always refused.
 2. `OpenProcess` requests only `PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE`.
-3. The live creation time is read with `GetProcessTimes` and compared with the snapshot's `sysinfo` start time (converted from Windows FILETIME seconds to Unix seconds).
-4. Only if they match is `TerminateProcess` called; the app then waits up to 1.5 s for exit.
+3. `GetProcessTimes` reads the live process creation time and compares it against the snapshot's `sysinfo` start time (Unix seconds).
+4. Only if they match is `TerminateProcess` called, followed by up to a `1.5 s` wait for exit.
 
-Failures distinguish already-exited processes, PID reuse/start-time mismatch, access denied, and timeout. A failed row kill leaves the process untouched. A batch kill continues through remaining targets and reports how many succeeded and which targets failed. After any successful kill the worker is asked to refresh immediately.
+Failures distinguish already-exited processes, PID reuse / start-time mismatch, access denied, and wait timeout. A failed row kill leaves the process untouched; a batch kill continues through the remaining targets and reports partial results.
 
-Critical process names (always confirmation): `dwm.exe`, `csrss.exe`, `wininit.exe`, `services.exe`, `lsass.exe`, `winlogon.exe`, `smss.exe`.
+**Critical Windows processes** (always require confirmation, even with `Shift+Click`, and show a red warning):
+`dwm.exe`, `csrss.exe`, `wininit.exe`, `services.exe`, `lsass.exe`, `winlogon.exe`, `smss.exe`. Terminating critical system processes can freeze or destabilize Windows.
 
-Processes running elevated or protected (for example some system services or games with anti-cheat) cannot be terminated by a non-elevated app; the footer will show "access denied" (Windows error 5) with a hint to run VRAM Monitor as administrator. Terminating critical system processes can freeze or crash Windows even after confirmation.
+Some processes (elevated services, protected system processes, or games with anti-cheat) cannot be terminated from a non-elevated instance. The footer reports Windows error `5` (access denied) and suggests running VRAM Monitor as administrator.
 
-## How the data is collected
+## VRAM measurement methodology
 
-One background worker thread polls once per second and publishes the latest snapshot; it wakes the UI with a repaint request. The UI itself requests a repaint after 1 s as a fallback.
+A single background worker thread polls once per second, publishes the newest snapshot, and requests a UI repaint.
 
 | Data | Source |
 | --- | --- |
-| GPU name, total VRAM, used VRAM | NVML (`nvml-wrapper`, device 0) |
-| Process PIDs | NVML `running_graphics_processes()` and `running_compute_processes()` (deduplicated by PID) |
-| Per-process VRAM | NVML `usedGpuMemory` when available; otherwise the Windows PDH fallback |
-| Process executable names and start times | `sysinfo`, refreshing only the PIDs that need metadata |
-| Per-user startup state | Windows registry (`HKCU\...\Run`) |
-| Termination identity check / kill | Win32 `OpenProcess`, `GetProcessTimes`, `TerminateProcess` |
+| GPU name, total VRAM, used VRAM | NVML (`nvml-wrapper`, device index `0`) |
+| Initial process PIDs | NVML `running_graphics_processes()` and `running_compute_processes()` (deduplicated by PID) |
+| Per-process VRAM | NVML `usedGpuMemory` when available; otherwise Windows PDH fallback |
+| Executable names & start times | `sysinfo`, refreshing only the PIDs returned by GPU queries |
+| Per-user autostart setting | Windows Registry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`) |
+| Verified termination | Win32 `OpenProcess`, `GetProcessTimes`, `TerminateProcess` |
 
-### WDDM fallback
+### NVML and WDDM fallback
 
-Under Windows Display Driver Model (WDDM) drivers — which includes consumer GeForce cards such as the RTX 4060 Ti — NVML reports per-process memory as `NVML_VALUE_NOT_AVAILABLE`. The app detects that (or an empty NVML process list) and falls back to Windows' own GPU performance counters:
+On Windows Display Driver Model (WDDM) drivers—including consumer GeForce cards—NVML reports per-process memory as `NVML_VALUE_NOT_AVAILABLE`. When any process value is unavailable (or NVML returns an empty list), VRAM Monitor falls back to Windows' own GPU performance counters:
 
-- The NVIDIA adapter's LUID is found with DXGI (`CreateDXGIFactory1` → `EnumAdapters1`, vendor `0x10DE`, non-software, largest dedicated memory).
-- PDH query `\GPU Process Memory(*)\Dedicated Usage` is read as raw large values.
-- Instance names are parsed as `pid_<pid>_luid_0x<high>_0x<low>_phys_<n>`; only entries whose LUID matches the NVIDIA adapter are used, and multiple entries for the same PID are summed.
+1. DXGI (`CreateDXGIFactory1` → `EnumAdapters1`) finds the non-software NVIDIA adapter (`0x10DE`) with the largest dedicated video memory and records its LUID.
+2. PDH queries `\GPU Process Memory(*)\Dedicated Usage` as raw large values.
+3. Instance names (`pid_<pid>_luid_0x<high>_0x<low>_phys_<n>`) are filtered to the matching LUID, and multiple entries for the same PID are summed.
 
-NVML is still used for the GPU name, total/used VRAM, and the initial PID list. If both sources fail to provide a process's memory, the row shows `N/A`; if neither source can enumerate any process, the footer says so. Values are dedicated GPU memory and should closely match Task Manager's per-process "Dedicated GPU memory" column; small differences can occur because the two tools sample counters at slightly different moments.
+Values represent **dedicated** GPU memory. They closely match Task Manager's per-process "Dedicated GPU memory" column, though minor differences are expected because each tool samples counters at slightly different moments.
 
-Limitations:
+If NVML fails to initialize, the worker retries every second and the UI displays **GPU data unavailable** (with the batch kill button disabled). If both NVML and PDH fail to provide a process's VRAM, its row shows `N/A`. If the PDH fallback cannot be opened, the footer shows **Per-process data limited** with details on hover.
 
-- NVIDIA GPUs only, single GPU (NVML device index 0).
-- Windows 10/11 with a desktop session; the UI requires an OpenGL 3.3-capable driver.
-- The per-process process count in the header is the total number of rows, regardless of the "Hogs only" filter.
+## Known limitations
 
-## Build
+- **NVIDIA GPUs only**, single GPU (NVML device index `0`).
+- **Windows 10/11 x64** only; requires an OpenGL 3.3-capable driver.
+- The `PROCESSES (N)` count in the header always reflects the total number of rows, regardless of the **Hogs only** filter.
+- If NVML succeeds at startup but a later `device_by_index(0)` or `memory_info()` call fails (for example during a driver reset), the worker keeps retrying those calls on the existing NVML handle rather than re-initializing NVML.
+- The release executable is **unsigned** (see SmartScreen notice above).
+- No system tray mode, auto-updater, or multi-GPU selector.
 
-Prerequisites:
+## Troubleshooting
 
-- Rust stable with the MSVC toolchain (built with Rust 1.101, edition 2024).
-- Visual Studio 2022 Build Tools with the "Desktop development with C++" workload (MSVC linker and Windows SDK).
-- A recent NVIDIA display driver (NVML).
-
-```powershell
-cargo build --release
-```
-
-The executable is `target\release\vram-monitor.exe` (about 5.1 MiB). The release profile uses `opt-level = "z"`, `lto = true`, `codegen-units = 1`, and `strip = true`. `.cargo/config.toml` builds the MSVC target with `+crt-static`, so the executable does not need the Visual C++ redistributable. `src/icon.rs` generates the 128×128 window icon as an RGBA buffer at startup and passes it to `ViewportBuilder::with_icon`; `build.rs` renders the same procedural design into a multi-resolution `.ico` in `OUT_DIR` and compiles it into the executable's resources with `rc.exe`, so Explorer and pinned taskbar shortcuts show the same icon. No image files are stored in the repository. The binary uses `#![windows_subsystem = "windows"]` outside test builds, so no console opens; fatal startup errors are shown in a native message box.
-
-Run tests and lints:
-
-```powershell
-cargo test
-cargo clippy --release -- -D warnings
-cargo fmt --check
-```
-
-Unit tests cover PID merge/dedup logic, sorting, formatting, hog/critical classification, confirmation policy, PDH instance parsing, quoted Run values, verified termination, and a Run-key round trip under an isolated test value name. The termination test launches and kills a disposable `ping.exe`; no real user application is touched. One ignored hardware probe is available:
-
-```powershell
-cargo test probe_hardware_counters -- --ignored --nocapture
-```
-
-## Usage
-
-1. Run the downloaded `vram-monitor.exe` or `target\release\vram-monitor.exe` (or enable **Start with Windows** and sign out/in).
-2. Watch total usage at the top; the process list updates every second and is sorted by VRAM descending.
-3. Click **Kill** on a row and confirm. Hold **Shift** while clicking to skip the dialog for ordinary processes.
-4. Use **Hogs only** to focus on known background hogs, or **Kill Background Hogs (N)** to review and terminate all of them at once.
-5. **Always on top** keeps the window above other windows for the current session; the setting is not persisted.
-6. Closing the window exits the worker thread cleanly.
+- **"VRAM Monitor could not start" on launch:** Ensure your GPU driver supports OpenGL 3.3 (try updating your NVIDIA driver).
+- **"GPU data unavailable":** Confirm an NVIDIA GPU and current driver are installed and NVML (`nvml.dll`) is available. Hover the footer for the underlying error message.
+- **Per-process VRAM shows `N/A` or "Per-process data limited":** Windows GPU performance counters may be unavailable or disabled for your driver session. Hover the footer for the exact PDH or DXGI error.
+- **"Access denied (Windows error 5)" when killing a process:** The target process is elevated or protected. Close it directly or run VRAM Monitor as administrator if appropriate.
+- **Old pinned taskbar icon:** If you previously pinned an older build, unpin and re-pin the executable so Windows refreshes its cached icon.
 
 ## Measured footprint
 
@@ -118,27 +123,63 @@ Measured on Windows with an NVIDIA GeForce RTX 4060 Ti (WDDM), 24 logical CPUs, 
 
 | Metric | Result |
 | --- | --- |
-| Idle CPU, 66 s sample after 10 s warm-up | **0.055 % of the whole machine** (≈ 1.3 % of one core; 0.875 s CPU over 66.2 s) |
-| Working Set – Private (Task Manager "Memory" style) at normal idle | **65–66 MiB** |
+| Idle CPU (66 s sample after 10 s warm-up) | **0.055 % of the whole machine** (≈ 1.3 % of one core; 0.875 s CPU over 66.2 s) |
+| Working Set – Private at normal idle | **65–66 MiB** |
 | Total Working Set at normal idle | **100–101 MiB** |
-| Private Bytes / commit charge at idle | about **96.5 MiB** |
-| Working Set right after a manual working-set trim (`EmptyWorkingSet`, e.g. Task Manager → "Trim working set") | **10–11 MiB total**, 5.5–6.5 MiB private; stays low while idle and pages back in on demand |
-| Loaded NVIDIA modules attributed to the process | `nvgpucomp64.dll` 105.7 MiB, `nvoglv64.dll` 46.6 MiB, `nvml.dll` 22.3 MiB (mapped images, largely shareable) |
+| Private Bytes / commit charge at idle | **~96.5 MiB** |
+| Working Set after manual `EmptyWorkingSet` trim | **10–11 MiB total**, 5.5–6.5 MiB private |
+| Loaded NVIDIA modules (mapped images, largely shareable) | `nvgpucomp64.dll` 105.7 MiB, `nvoglv64.dll` 46.6 MiB, `nvml.dll` 22.3 MiB |
 | Threads / handles at idle | 10–15 / ~363 |
 | Poll interval | 1000 ms |
 
-The 1 s polling cadence (NVML queries, a PDH sample, a filtered `sysinfo` refresh, and one redraw) accounts for roughly 1.3 % of a single core, or about 0.055 % of this 24-thread machine. Resident memory depends on the working-set state: at normal idle the process holds 100–101 MiB total working set (65–66 MiB private), with the rest being shareable NVIDIA driver pages. A manual working-set trim drops it to about 10–11 MiB total (5.5–6.5 MiB private), where it remains while idle and faults pages back in as needed. Private commit stays around 96.5 MiB; the app does not call `EmptyWorkingSet` on itself, so the normal-idle figures are the ones to expect after launch.
+These figures reflect the single measured system above and are not comparative claims against other tools. The app does not call `EmptyWorkingSet` on itself, so the normal-idle figures are what to expect after launch.
 
-## Project layout
+## Building from source
 
-| File | Responsibility |
+Prerequisites:
+
+- Rust stable with the MSVC toolchain (MSRV `1.95`, edition `2024`; `v0.1.0` was built with Rust `1.101.0`).
+- Visual Studio 2022 Build Tools with the "Desktop development with C++" workload (MSVC linker, Windows SDK, and `rc.exe`).
+- A recent NVIDIA display driver (NVML).
+
+```powershell
+cargo build --release --locked
+```
+
+The binary is written to `target\release\vram-monitor.exe` (~5.1 MiB). Release builds use `opt-level = "z"`, `lto = true`, `codegen-units = 1`, and `strip = true`. `.cargo/config.toml` passes `+crt-static` for `x86_64-pc-windows-msvc` so no VC++ Redistributable is needed.
+
+Run checks:
+
+```powershell
+cargo fmt --check
+cargo clippy --locked -- -D warnings
+cargo test --locked
+```
+
+One ignored hardware probe is available on machines with an NVIDIA GPU:
+
+```powershell
+cargo test probe_hardware_counters -- --ignored --nocapture
+```
+
+### Project layout
+
+| Path | Responsibility |
 | --- | --- |
-| `src/main.rs` | Windows-subsystem entry point, fixed-size native window options, window icon setup, fatal error message box |
-| `src/icon.rs` | Dependency-free procedural monochrome icon generator (RGBA pixels for the window and the executable resource) |
-| `src/app.rs` | egui UI, styling, confirmation modal, action handling, footer/status messages |
-| `src/monitor.rs` | Polling worker, snapshot model, NVML/PDH merge, `sysinfo` lookup, formatting, hog/critical classification |
+| `src/main.rs` | Windows-subsystem entry point, fixed-size window options, icon setup, fatal error dialog |
+| `src/icon.rs` | Procedural monochrome icon generator (RGBA pixels for window and `.ico` resource) |
+| `src/app.rs` | `egui` UI, styling, confirmation modal, kill/toggle actions, footer status |
+| `src/monitor.rs` | Background polling thread, snapshot model, NVML/PDH merge, `sysinfo` lookup, classification |
 | `src/win_gpu.rs` | DXGI NVIDIA adapter LUID lookup and PDH `GPU Process Memory` reader |
-| `src/platform.rs` | Verified process termination and Windows Run-key autostart read/write/delete |
-| `build.rs` | Renders the procedural `.ico` and embeds it into the executable resources with `rc.exe` |
-| `.cargo/config.toml` | Static MSVC C runtime for a self-contained executable |
+| `src/platform.rs` | PID + creation-time verified termination and `HKCU\...\Run` autostart helper |
+| `build.rs` | Renders the procedural `.ico` into `OUT_DIR` and compiles it with `rc.exe` |
+| `.cargo/config.toml` | Static MSVC C runtime linkage |
 | `Cargo.toml` | Dependencies and size-oriented release profile |
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for design principles, local checks, and PR guidelines. To report a security issue, see [SECURITY.md](SECURITY.md).
+
+## License
+
+VRAM Monitor is dual-licensed under your choice of either the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE) (SPDX: `MIT OR Apache-2.0`).

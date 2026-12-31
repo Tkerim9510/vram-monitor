@@ -1,0 +1,62 @@
+name: Bug report
+description: Report a crash, incorrect VRAM reading, or unexpected behavior.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Launch vram-monitor.exe
+        2. ...
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: VRAM Monitor version
+      placeholder: e.g., v0.1.0 (from Releases) or commit hash
+    validations:
+      required: true
+
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: e.g., Windows 11 24H2 (x64)
+    validations:
+      required: true
+
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU and NVIDIA driver version
+      placeholder: e.g., RTX 4060 Ti, driver 5xx.xx (WDDM)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: source
+    attributes:
+      label: Per-process data source shown in footer
+      options:
+        - NVML
+        - Windows GPU counters (WDDM fallback)
+        - Mixed (NVML + Windows counters)
+        - Unavailable / error
+        - Not sure
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Additional details
+      description: Footer hover text, error messages, or comparison with Task Manager (avoid posting sensitive information).

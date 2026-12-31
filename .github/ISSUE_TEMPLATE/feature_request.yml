@@ -1,0 +1,25 @@
+name: Feature request
+description: Suggest a focused improvement that fits VRAM Monitor's lightweight philosophy.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What problem does this solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Keep proposals lightweight and native to Rust/Windows where possible.
+    validations:
+      required: true
+
+  - type: textarea
+    id: tradeoffs
+    attributes:
+      label: Footprint / dependency impact (optional)
+      description: Does this require new crates, extra polling, background activity, or UI changes?

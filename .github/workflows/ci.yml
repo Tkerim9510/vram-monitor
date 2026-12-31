@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format, Lint, Test, and Release Build
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --locked -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release executable
+        run: cargo build --release --locked
+
+      - name: Verify static CRT linkage
+        shell: pwsh
+        run: |
+          $exe = "target\release\vram-monitor.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Release binary not found at $exe"
+          }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = $null
+          if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if ($vsPath) {
+              $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin\.exe$' } |
+                Sort-Object FullName -Descending |
+                Select-Object -First 1 -ExpandProperty FullName
+            }
+          }
+          if (-not $dumpbin) {
+            $dumpbin = (Get-Command dumpbin.exe -ErrorAction SilentlyContinue).Source
+          }
+          if (-not $dumpbin) {
+            throw "dumpbin.exe not found; cannot verify static CRT linkage"
+          }
+          $imports = & $dumpbin /nologo /dependents $exe |
+            ForEach-Object { $_.Trim() } |
+            Where-Object { $_ -match '\.dll$' }
+          Write-Host "DLL imports:"
+          $imports | ForEach-Object { Write-Host "  $_" }
+          $crt = $imports | Where-Object { $_ -match '^(VCRUNTIME|MSVCP|api-ms-win-crt-)' }
+          if ($crt) {
+            throw "Dynamic CRT imports found (expected +crt-static): $($crt -join ', ')"
+          }
+
+      - name: Verify Cargo.lock is unchanged
+        shell: pwsh
+        run: |
+          git diff --exit-code -- Cargo.lock
+          if ($LASTEXITCODE -ne 0) {
+            throw "Cargo.lock was modified by the build"
+          }
