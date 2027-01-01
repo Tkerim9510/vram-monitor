@@ -99,13 +99,87 @@ pub struct AdapterIds {
 
 /// Stable identity used to resolve a persisted adapter preference across reboots.
 /// LUIDs are session-scoped and are not part of this key.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StableAdapterKey {
     pub vendor_id: u32,
     pub device_id: u32,
     pub subsys_id: u32,
     pub name: String,
     pub occurrence_index: u32,
+}
+
+/// Adapter characteristics queried from native Windows sources.
+///
+/// `None` means the corresponding property was not available on this OS or
+/// could not be queried; it is deliberately distinct from a negative answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AdapterTraits {
+    /// DXCore `IsHardware`; `Some(false)` identifies a software adapter.
+    pub is_hardware: Option<bool>,
+    /// DXCore `IsIntegrated`; authoritative integrated-GPU classification.
+    pub is_integrated: Option<bool>,
+    /// DXCore `IsDetachable`.
+    pub is_detachable: Option<bool>,
+    /// Whether `IDXGIAdapter::EnumOutputs(0)` returned a display output.
+    pub has_display_output: Option<bool>,
+    /// D3DKMT `ADAPTERTYPE_SOFTWARE_DEVICE`.
+    pub is_software_device: Option<bool>,
+    /// D3DKMT `ADAPTERTYPE_INDIRECT_DISPLAY_DEVICE`.
+    pub is_indirect_display_device: Option<bool>,
+    /// D3DKMT `ADAPTERTYPE_PARAVIRTUALIZED`.
+    pub is_paravirtualized: Option<bool>,
+    /// D3DKMT `ADAPTERTYPE_COMPUTE_ONLY`.
+    pub is_compute_only: Option<bool>,
+    /// D3DKMT `ADAPTERTYPE_DISPLAY_SUPPORTED`.
+    pub is_display_supported: Option<bool>,
+    /// D3DKMT `ADAPTERTYPE_RENDER_SUPPORTED`.
+    pub is_render_supported: Option<bool>,
+    /// D3DKMT `ADAPTERTYPE_HYBRID_DISCRETE`.
+    pub is_hybrid_discrete: Option<bool>,
+    /// D3DKMT `ADAPTERTYPE_HYBRID_INTEGRATED`.
+    pub is_hybrid_integrated: Option<bool>,
+}
+
+impl AdapterTraits {
+    /// True when native Windows information identifies a software adapter
+    /// rather than a hardware-backed device.
+    pub const fn is_software(&self) -> bool {
+        matches!(self.is_hardware, Some(false)) || matches!(self.is_software_device, Some(true))
+    }
+
+    /// True when native Windows information explicitly identifies an adapter
+    /// that cannot render. Missing traits remain unknown rather than false.
+    pub const fn is_non_render_device(&self) -> bool {
+        matches!(self.is_render_supported, Some(false))
+            || matches!(self.is_compute_only, Some(true))
+    }
+
+    /// True when the adapter is positively identified as physical hardware
+    /// that is not paravirtualized. Used only to rank primary selection; it is
+    /// never used to discard adapters.
+    pub const fn is_confirmed_physical_hardware(&self) -> bool {
+        if matches!(self.is_paravirtualized, Some(true)) || matches!(self.is_hardware, Some(false))
+        {
+            return false;
+        }
+        matches!(self.is_hardware, Some(true)) || matches!(self.is_paravirtualized, Some(false))
+    }
+
+    /// True when discovery should skip the adapter entirely: software,
+    /// indirect-display, or explicitly non-render adapters.
+    ///
+    /// Paravirtualized adapters are intentionally not excluded here. GPU-P
+    /// environments expose a paravirtualized render adapter as the only usable
+    /// GPU, so it must remain in the inventory and is merely deprioritized by
+    /// primary selection. Uncertainty remains for adapters that report
+    /// `IsHardware == true` together with `ADAPTERTYPE_PARAVIRTUALIZED`, or
+    /// whose render-support bits are unavailable; keeping them avoids hiding a
+    /// usable virtualized GPU.
+    pub const fn is_excluded_from_discovery(&self) -> bool {
+        self.is_software()
+            || matches!(self.is_indirect_display_device, Some(true))
+            || self.is_non_render_device()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,25 +208,49 @@ impl MemoryPool {
 pub enum MemoryModel {
     Discrete,
     Unified,
+    /// Native adapter characteristics did not establish a memory model.
+    Unknown,
 }
 
 impl MemoryModel {
-    /// Integrated or unified-memory adapters report little or no dedicated
-    /// video memory and a much larger shared system-memory pool.
-    pub const fn classify(dedicated_total: u64, shared_total: u64) -> Self {
-        if dedicated_total == 0
-            || (shared_total > 0 && shared_total >= dedicated_total.saturating_mul(2))
-        {
-            Self::Unified
-        } else {
-            Self::Discrete
+    /// Classifies an adapter from explicit native characteristics instead of
+    /// comparing shared and dedicated capacity.
+    ///
+    /// DXCore `IsIntegrated` (and the D3DKMT hybrid bits) are authoritative
+    /// adapter properties. Shared-system-memory capacity is never used as a
+    /// proxy for integration because Windows reports roughly half of system
+    /// RAM as shared memory even on discrete GPUs with large system memory.
+    ///
+    /// When those properties are unavailable, the only capacity-derived case
+    /// accepted is an explicitly reported zero dedicated pool: a hardware
+    /// adapter with no dedicated memory has no discrete pool to use. Every
+    /// other unknown case stays [`MemoryModel::Unknown`], including missing
+    /// capacity data and small dedicated carve-outs.
+    pub const fn classify(traits: &AdapterTraits, dedicated_total: Reading<u64>) -> Self {
+        if let Some(is_integrated) = traits.is_integrated {
+            return if is_integrated {
+                Self::Unified
+            } else {
+                Self::Discrete
+            };
+        }
+        if matches!(traits.is_hybrid_integrated, Some(true)) {
+            return Self::Unified;
+        }
+        if matches!(traits.is_hybrid_discrete, Some(true)) {
+            return Self::Discrete;
+        }
+        match dedicated_total {
+            Reading::Value(0) => Self::Unified,
+            Reading::Value(_) | Reading::Unavailable(_) => Self::Unknown,
         }
     }
 
-    pub const fn primary_pool(self) -> MemoryPool {
+    pub const fn primary_pool(self) -> Option<MemoryPool> {
         match self {
-            Self::Discrete => MemoryPool::Dedicated,
-            Self::Unified => MemoryPool::Shared,
+            Self::Discrete => Some(MemoryPool::Dedicated),
+            Self::Unified => Some(MemoryPool::Shared),
+            Self::Unknown => None,
         }
     }
 
@@ -160,11 +258,191 @@ impl MemoryModel {
         match self {
             Self::Discrete => "Discrete",
             Self::Unified => "Unified",
+            Self::Unknown => "Unknown",
         }
     }
 }
 
-/// Vendor-neutral adapter description captured from DXGI during discovery.
+/// Capacity provenance for the value shown in the header. Numbers from
+/// different sources are not interchangeable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapacityBasis {
+    /// DXGI `DedicatedVideoMemory`: usable dedicated capacity of the WDDM
+    /// dedicated segments. It excludes memory reserved by the driver/firmware
+    /// outside those segments.
+    DxgiDedicatedSegment,
+    /// DXGI `SharedSystemMemory`: maximum system memory the GPU may consume;
+    /// this is a limit, not a reservation.
+    DxgiSharedSystemMemory,
+}
+
+impl CapacityBasis {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DxgiDedicatedSegment => "DXGI dedicated segment",
+            Self::DxgiSharedSystemMemory => "DXGI shared limit",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::DxgiDedicatedSegment => {
+                "DXGI dedicated video memory: usable WDDM dedicated capacity; excludes driver/firmware-reserved memory"
+            }
+            Self::DxgiSharedSystemMemory => {
+                "DXGI shared system memory: maximum shared system RAM the GPU may consume (limit, not reserved)"
+            }
+        }
+    }
+}
+
+/// A capacity reading together with the semantics of its source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capacity {
+    pub total: Reading<u64>,
+    pub basis: CapacityBasis,
+}
+
+impl Capacity {
+    pub const fn dxgi_dedicated(total: Reading<u64>) -> Self {
+        Self {
+            total,
+            basis: CapacityBasis::DxgiDedicatedSegment,
+        }
+    }
+
+    pub const fn dxgi_shared(total: Reading<u64>) -> Self {
+        Self {
+            total,
+            basis: CapacityBasis::DxgiSharedSystemMemory,
+        }
+    }
+}
+
+/// Freshness of secondary metadata cached across polling ticks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetadataFreshness {
+    /// Refreshed successfully at the most recent adapter rediscovery boundary.
+    Current,
+    /// The most recent refresh failed; the retained value is the last
+    /// successful reading and is not freshly verified.
+    Stale,
+    /// No successful value is available.
+    Unavailable,
+}
+
+impl MetadataFreshness {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Stale => "stale",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// Secondary NVIDIA device metadata (`memory_info().total`) kept separate from
+/// the primary gauge capacity. NVML reports total device memory including
+/// driver/firmware-reserved memory, whereas the gauge uses the usable DXGI
+/// WDDM dedicated segment; the two values are never mixed in usage math.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvmlDeviceMetadata {
+    pub total: Reading<u64>,
+    pub freshness: MetadataFreshness,
+}
+
+impl NvmlDeviceMetadata {
+    pub const fn current(total: u64) -> Self {
+        Self {
+            total: Reading::Value(total),
+            freshness: MetadataFreshness::Current,
+        }
+    }
+
+    pub const fn stale(total: u64) -> Self {
+        Self {
+            total: Reading::Value(total),
+            freshness: MetadataFreshness::Stale,
+        }
+    }
+
+    pub const fn unavailable() -> Self {
+        Self {
+            total: Reading::Unavailable(UnavailableReason::NoData),
+            freshness: MetadataFreshness::Unavailable,
+        }
+    }
+}
+
+/// Exact adapter identity guarding NVML metadata cached between rediscoveries.
+/// A change in any component invalidates the cached value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvmlAdapterIdentity {
+    pub luid: AdapterLuid,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub subsys_id: u32,
+}
+
+impl NvmlAdapterIdentity {
+    pub const fn from_descriptor(descriptor: &AdapterDescriptor) -> Self {
+        Self {
+            luid: descriptor.luid,
+            vendor_id: descriptor.ids.vendor_id,
+            device_id: descriptor.ids.device_id,
+            subsys_id: descriptor.ids.subsys_id,
+        }
+    }
+}
+
+/// Explicit, documented policy for choosing the adapter shown by default.
+///
+/// Enumeration order is not preference information. The policy prefers
+/// confirmed physical hardware over paravirtualized or unknown adapters, then
+/// prefers discrete over unknown over integrated memory models, then adapters
+/// with a display output, then a stable identity tie-break. It never chooses by
+/// capacity alone and does not discard other adapters from the discovered
+/// inventory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrimarySelectionPolicy {
+    #[default]
+    PhysicalThenDiscreteThenDisplayAttachedThenStableKey,
+}
+
+impl PrimarySelectionPolicy {
+    #[allow(dead_code)]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PhysicalThenDiscreteThenDisplayAttachedThenStableKey => {
+                "Prefer physical hardware, then discrete, display-attached, and stable identity"
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdapterTotals {
+    pub dedicated: Reading<u64>,
+    pub shared: Reading<u64>,
+}
+
+impl AdapterTotals {
+    #[allow(dead_code)]
+    pub const fn known(dedicated: u64, shared: u64) -> Self {
+        Self {
+            dedicated: Reading::Value(dedicated),
+            shared: Reading::Value(shared),
+        }
+    }
+
+    pub const fn new(dedicated: Reading<u64>, shared: Reading<u64>) -> Self {
+        Self { dedicated, shared }
+    }
+}
+
+/// Vendor-neutral adapter description captured from DXGI/DXCore/D3DKMT during
+/// discovery. Capacities remain explicit readings so missing data is never
+/// represented as zero.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdapterDescriptor {
     /// Session-scoped identifier; never persisted as an adapter preference.
@@ -174,9 +452,10 @@ pub struct AdapterDescriptor {
     pub name: String,
     pub vendor: Vendor,
     pub ids: AdapterIds,
+    pub traits: AdapterTraits,
     pub is_primary: bool,
-    pub dedicated_total: u64,
-    pub shared_total: u64,
+    pub dedicated_total: Reading<u64>,
+    pub shared_total: Reading<u64>,
     pub memory_model: MemoryModel,
 }
 
@@ -186,9 +465,9 @@ impl AdapterDescriptor {
         stable_key: StableAdapterKey,
         name: impl Into<String>,
         ids: AdapterIds,
+        traits: AdapterTraits,
         is_primary: bool,
-        dedicated_total: u64,
-        shared_total: u64,
+        totals: AdapterTotals,
     ) -> Self {
         let name = name.into();
         let stable_key = StableAdapterKey {
@@ -205,12 +484,68 @@ impl AdapterDescriptor {
             name,
             vendor: classify_vendor(ids.vendor_id),
             ids,
+            traits,
             is_primary,
-            dedicated_total,
-            shared_total,
-            memory_model: MemoryModel::classify(dedicated_total, shared_total),
+            dedicated_total: totals.dedicated,
+            shared_total: totals.shared,
+            memory_model: MemoryModel::classify(&traits, totals.dedicated),
         }
     }
+}
+
+fn memory_model_preference_rank(model: MemoryModel) -> u8 {
+    match model {
+        MemoryModel::Discrete => 0,
+        MemoryModel::Unknown => 1,
+        MemoryModel::Unified => 2,
+    }
+}
+
+fn display_output_preference_rank(has_output: Option<bool>) -> u8 {
+    match has_output {
+        Some(true) => 0,
+        None => 1,
+        Some(false) => 2,
+    }
+}
+
+fn physical_hardware_preference_rank(traits: &AdapterTraits) -> u8 {
+    if matches!(traits.is_paravirtualized, Some(true)) {
+        2
+    } else if traits.is_confirmed_physical_hardware() {
+        0
+    } else {
+        1
+    }
+}
+
+/// Total deterministic ordering used only as the final tie-break of the
+/// primary selection policy. Enumeration order and LUIDs are excluded.
+pub fn compare_adapter_preference(
+    a: &AdapterDescriptor,
+    b: &AdapterDescriptor,
+) -> std::cmp::Ordering {
+    physical_hardware_preference_rank(&a.traits)
+        .cmp(&physical_hardware_preference_rank(&b.traits))
+        .then_with(|| {
+            memory_model_preference_rank(a.memory_model)
+                .cmp(&memory_model_preference_rank(b.memory_model))
+        })
+        .then_with(|| {
+            display_output_preference_rank(a.traits.has_display_output)
+                .cmp(&display_output_preference_rank(b.traits.has_display_output))
+        })
+        .then_with(|| a.stable_key.cmp(&b.stable_key))
+}
+
+/// Returns the index of the adapter selected by the default policy, or `None`
+/// when the inventory is empty.
+pub fn select_primary_index(adapters: &[AdapterDescriptor]) -> Option<usize> {
+    adapters
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| compare_adapter_preference(a, b))
+        .map(|(index, _)| index)
 }
 
 /// Explicit metric availability. `Unavailable` is never equivalent to zero.
@@ -281,6 +616,7 @@ impl fmt::Display for UnavailableReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Metric {
     AdapterCapacity,
+    DeviceTotalMetadata,
     DedicatedUsage,
     SharedUsage,
     PerProcessMemory,
@@ -291,6 +627,7 @@ impl Metric {
     pub const fn label(self) -> &'static str {
         match self {
             Self::AdapterCapacity => "Adapter capacity",
+            Self::DeviceTotalMetadata => "Device total metadata",
             Self::DedicatedUsage => "Dedicated usage",
             Self::SharedUsage => "Shared usage",
             Self::PerProcessMemory => "Per-process memory",
@@ -480,21 +817,46 @@ impl MemoryReadings {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiscoveryResult {
     pub adapters: Vec<AdapterDescriptor>,
-    /// Adapter LUIDs deliberately skipped (for example software adapters) so
-    /// PDH instance tracking does not mistake them for hot-plugged hardware.
+    /// Adapter LUIDs deliberately skipped (software, indirect-display, or
+    /// non-render adapters) so PDH instance tracking does not mistake them for
+    /// hot-plugged hardware.
     pub ignored_luids: Vec<AdapterLuid>,
     pub diagnostics: Vec<Diagnostic>,
+    pub selection_policy: PrimarySelectionPolicy,
 }
 
 /// Per-adapter immutable snapshot consumed by the UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdapterSnapshot {
     pub descriptor: AdapterDescriptor,
+    pub dedicated_capacity: Capacity,
+    pub shared_capacity: Capacity,
+    /// Secondary NVIDIA device total metadata; never used as gauge capacity.
+    pub nvml_device_metadata: Option<NvmlDeviceMetadata>,
     pub dedicated_used: Reading<u64>,
     pub shared_used: Reading<u64>,
     pub processes: ProcessData,
     pub capabilities: Vec<Capability>,
     pub diagnostics: Vec<Diagnostic>,
+}
+
+fn select_display_pool(
+    primary_pool: Option<MemoryPool>,
+    dedicated_capacity: Reading<u64>,
+    shared_capacity: Reading<u64>,
+    dedicated_used: Reading<u64>,
+    shared_used: Reading<u64>,
+) -> MemoryPool {
+    if let Some(pool) = primary_pool {
+        return pool;
+    }
+    if dedicated_capacity.is_available() || dedicated_used.is_available() {
+        MemoryPool::Dedicated
+    } else if shared_capacity.is_available() || shared_used.is_available() {
+        MemoryPool::Shared
+    } else {
+        MemoryPool::Dedicated
+    }
 }
 
 impl AdapterSnapshot {
@@ -520,22 +882,45 @@ impl AdapterSnapshot {
         self.descriptor.memory_model
     }
 
-    pub fn primary_pool(&self) -> MemoryPool {
+    /// Model-established primary pool. `None` for an unknown memory model.
+    pub fn primary_pool(&self) -> Option<MemoryPool> {
         self.descriptor.memory_model.primary_pool()
     }
 
+    /// Pool shown in the compact header gauge.
+    ///
+    /// Discrete models use dedicated memory and unified/integrated models use
+    /// shared memory. Unknown models never silently fall back to shared memory
+    /// when valid dedicated data exists; dedicated is preferred so valid
+    /// dedicated information is not hidden. Both pools remain available in the
+    /// tooltip.
+    pub fn display_pool(&self) -> MemoryPool {
+        select_display_pool(
+            self.primary_pool(),
+            self.dedicated_capacity.total,
+            self.shared_capacity.total,
+            self.dedicated_used,
+            self.shared_used,
+        )
+    }
+
+    pub fn primary_capacity(&self) -> Capacity {
+        match self.display_pool() {
+            MemoryPool::Dedicated => self.dedicated_capacity,
+            MemoryPool::Shared => self.shared_capacity,
+        }
+    }
+
     pub fn primary_used(&self) -> Reading<u64> {
-        match self.primary_pool() {
+        match self.display_pool() {
             MemoryPool::Dedicated => self.dedicated_used,
             MemoryPool::Shared => self.shared_used,
         }
     }
 
-    pub fn primary_total(&self) -> u64 {
-        match self.primary_pool() {
-            MemoryPool::Dedicated => self.descriptor.dedicated_total,
-            MemoryPool::Shared => self.descriptor.shared_total,
-        }
+    #[allow(dead_code)]
+    pub fn primary_total(&self) -> Reading<u64> {
+        self.primary_capacity().total
     }
 
     #[allow(dead_code)]
@@ -587,12 +972,18 @@ impl AppSnapshot {
         }
     }
 
-    /// Chooses the DXGI primary adapter; never silently picks the largest GPU.
+    /// Chooses the explicit primary flag, or applies the documented selection
+    /// policy when a snapshot was constructed without one. Never picks by
+    /// enumeration order or largest capacity.
     pub fn primary_adapter(&self) -> Option<&AdapterSnapshot> {
         self.adapters
             .iter()
             .find(|adapter| adapter.is_primary())
-            .or_else(|| self.adapters.first())
+            .or_else(|| {
+                self.adapters
+                    .iter()
+                    .min_by(|a, b| compare_adapter_preference(&a.descriptor, &b.descriptor))
+            })
     }
 
     pub fn process_data(&self) -> Option<&ProcessData> {
@@ -645,13 +1036,47 @@ fn process_capabilities(processes: &ProcessData) -> Vec<Capability> {
     }
 }
 
+/// Per-adapter data supplied by a monitoring backend for one poll.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdapterPoll {
+    pub processes: ProcessData,
+    pub diagnostics: Vec<Diagnostic>,
+    /// Secondary NVIDIA device total metadata kept separate from the primary
+    /// gauge capacity.
+    pub nvml_device_metadata: Option<NvmlDeviceMetadata>,
+}
+
+impl AdapterPoll {
+    pub fn processes_unavailable(reason: UnavailableReason) -> Self {
+        Self {
+            processes: ProcessData::Unavailable(reason),
+            diagnostics: Vec::new(),
+            nvml_device_metadata: None,
+        }
+    }
+}
+
 /// Pure merge of one discovered adapter with PDH adapter-memory readings and
 /// process data. Missing readings stay explicitly unavailable.
+#[allow(dead_code)]
 pub fn merge_adapter_snapshot(
     descriptor: AdapterDescriptor,
     memory: &MemoryReadings,
     processes: ProcessData,
     extra_diagnostics: Vec<Diagnostic>,
+) -> AdapterSnapshot {
+    merge_adapter_snapshot_with_metadata(descriptor, memory, processes, extra_diagnostics, None)
+}
+
+/// Merges one adapter snapshot. Primary capacity always comes from DXGI; NVML
+/// device total is retained only as secondary metadata and never substituted
+/// into the gauge, percentage, or overflow calculations.
+pub fn merge_adapter_snapshot_with_metadata(
+    descriptor: AdapterDescriptor,
+    memory: &MemoryReadings,
+    processes: ProcessData,
+    extra_diagnostics: Vec<Diagnostic>,
+    nvml_device_metadata: Option<NvmlDeviceMetadata>,
 ) -> AdapterSnapshot {
     let luid = descriptor.luid;
     let dedicated_used =
@@ -661,9 +1086,31 @@ pub fn merge_adapter_snapshot(
     let shared_used = resolve_metric(luid, memory.shared_state, &memory.adapters, |reading| {
         reading.shared_used
     });
+    let dedicated_capacity = Capacity::dxgi_dedicated(descriptor.dedicated_total);
+    let shared_capacity = Capacity::dxgi_shared(descriptor.shared_total);
+    let display_pool = select_display_pool(
+        descriptor.memory_model.primary_pool(),
+        descriptor.dedicated_total,
+        descriptor.shared_total,
+        dedicated_used,
+        shared_used,
+    );
 
+    let dxgi_capacity_available = match display_pool {
+        MemoryPool::Dedicated => descriptor.dedicated_total.is_available(),
+        MemoryPool::Shared => descriptor.shared_total.is_available(),
+    };
+    let dxgi_capacity_capability = if dxgi_capacity_available {
+        Capability::available(Metric::AdapterCapacity, Source::Dxgi)
+    } else {
+        Capability::unavailable(
+            Metric::AdapterCapacity,
+            Source::Dxgi,
+            UnavailableReason::NoData,
+        )
+    };
     let mut capabilities = vec![
-        Capability::available(Metric::AdapterCapacity, Source::Dxgi),
+        dxgi_capacity_capability,
         Capability::from_reading(
             Metric::DedicatedUsage,
             Source::PdhAdapterMemory,
@@ -671,6 +1118,13 @@ pub fn merge_adapter_snapshot(
         ),
         Capability::from_reading(Metric::SharedUsage, Source::PdhAdapterMemory, &shared_used),
     ];
+    if let Some(metadata) = nvml_device_metadata {
+        capabilities.push(Capability::from_reading(
+            Metric::DeviceTotalMetadata,
+            Source::Nvml,
+            &metadata.total,
+        ));
+    }
     capabilities.extend(process_capabilities(&processes));
 
     let mut diagnostics = memory.diagnostics.clone();
@@ -682,6 +1136,9 @@ pub fn merge_adapter_snapshot(
 
     AdapterSnapshot {
         descriptor,
+        dedicated_capacity,
+        shared_capacity,
+        nvml_device_metadata,
         dedicated_used,
         shared_used,
         processes,
@@ -696,7 +1153,7 @@ pub fn merge_adapter_snapshot(
 pub fn build_app_snapshot(
     discovery: &DiscoveryResult,
     memory: &MemoryReadings,
-    mut processes_for: impl FnMut(&AdapterDescriptor) -> (ProcessData, Vec<Diagnostic>),
+    mut poll_for: impl FnMut(&AdapterDescriptor) -> AdapterPoll,
 ) -> AppSnapshot {
     if discovery.adapters.is_empty() {
         let diagnostic = discovery.diagnostics.first().cloned().unwrap_or_else(|| {
@@ -714,8 +1171,12 @@ pub fn build_app_snapshot(
         .adapters
         .iter()
         .map(|descriptor| {
-            let (processes, extra_diagnostics) = processes_for(descriptor);
-            let mut extra_diagnostics = extra_diagnostics;
+            let poll = poll_for(descriptor);
+            let AdapterPoll {
+                processes,
+                diagnostics: mut extra_diagnostics,
+                nvml_device_metadata,
+            } = poll;
             extra_diagnostics.extend(
                 discovery
                     .diagnostics
@@ -723,7 +1184,13 @@ pub fn build_app_snapshot(
                     .filter(|diagnostic| diagnostic.applies_to(descriptor.luid))
                     .cloned(),
             );
-            merge_adapter_snapshot(descriptor.clone(), memory, processes, extra_diagnostics)
+            merge_adapter_snapshot_with_metadata(
+                descriptor.clone(),
+                memory,
+                processes,
+                extra_diagnostics,
+                nvml_device_metadata,
+            )
         })
         .collect();
     AppSnapshot::ready(adapters)
@@ -813,10 +1280,20 @@ mod tests {
         }
     }
 
-    fn descriptor(
+    fn hardware_traits(is_integrated: bool) -> AdapterTraits {
+        AdapterTraits {
+            is_hardware: Some(true),
+            is_integrated: Some(is_integrated),
+            has_display_output: Some(true),
+            ..Default::default()
+        }
+    }
+
+    fn descriptor_traits(
         luid: AdapterLuid,
         name: &str,
         ids: AdapterIds,
+        traits: AdapterTraits,
         primary: bool,
         dedicated_total: u64,
         shared_total: u64,
@@ -832,6 +1309,25 @@ mod tests {
             },
             name,
             ids,
+            traits,
+            primary,
+            AdapterTotals::known(dedicated_total, shared_total),
+        )
+    }
+
+    fn descriptor(
+        luid: AdapterLuid,
+        name: &str,
+        ids: AdapterIds,
+        primary: bool,
+        dedicated_total: u64,
+        shared_total: u64,
+    ) -> AdapterDescriptor {
+        descriptor_traits(
+            luid,
+            name,
+            ids,
+            hardware_traits(false),
             primary,
             dedicated_total,
             shared_total,
@@ -860,29 +1356,189 @@ mod tests {
     }
 
     #[test]
-    fn classifies_memory_models() {
-        // AMD RX 7700 XT class discrete adapter.
-        assert_eq!(
-            MemoryModel::classify(12 * 1024 * 1024 * 1024, 16 * 1024 * 1024 * 1024),
-            MemoryModel::Discrete
+    fn classifies_memory_models_from_native_traits_not_capacity_ratio() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let discrete = hardware_traits(false);
+        let integrated = hardware_traits(true);
+
+        // Discrete GPUs stay discrete with 16, 32, or 64 GiB class system RAM.
+        for (dedicated, shared) in [
+            (8 * GIB, 16 * GIB),
+            (8 * GIB, 32 * GIB),
+            (12 * GIB, 32 * GIB),
+        ] {
+            let d = descriptor_traits(
+                AdapterLuid::new(0, 1),
+                "Discrete GPU",
+                ids(AMD_VENDOR_ID, 1),
+                discrete,
+                false,
+                dedicated,
+                shared,
+            );
+            assert_eq!(d.memory_model, MemoryModel::Discrete);
+        }
+
+        // Intel UHD 770-class integrated adapter with a 128 MiB carve-out.
+        let intel = descriptor_traits(
+            AdapterLuid::new(0, 2),
+            "Intel(R) UHD Graphics 770",
+            ids(INTEL_VENDOR_ID, 0x4680),
+            integrated,
+            false,
+            128 * 1024 * 1024,
+            16 * GIB,
         );
-        // Integrated GPU with no dedicated pool.
+        assert_eq!(intel.memory_model, MemoryModel::Unified);
+
+        // The same capacities without an explicit integrated property are
+        // uncertain, not guessed from the shared/dedicated ratio.
+        let unknown = descriptor_traits(
+            AdapterLuid::new(0, 3),
+            "Unknown Adapter",
+            ids(0x1234, 0x5678),
+            AdapterTraits::default(),
+            false,
+            128 * 1024 * 1024,
+            16 * GIB,
+        );
+        assert_eq!(unknown.memory_model, MemoryModel::Unknown);
+
+        // Explicit zero dedicated capacity is a memory characteristic, not a
+        // ratio heuristic: a hardware adapter with no dedicated pool is unified.
+        let zero_dedicated = MemoryModel::classify(&AdapterTraits::default(), Reading::Value(0));
+        assert_eq!(zero_dedicated, MemoryModel::Unified);
         assert_eq!(
-            MemoryModel::classify(0, 16 * 1024 * 1024 * 1024),
+            MemoryModel::Discrete.primary_pool(),
+            Some(MemoryPool::Dedicated)
+        );
+        assert_eq!(
+            MemoryModel::Unified.primary_pool(),
+            Some(MemoryPool::Shared)
+        );
+        assert_eq!(MemoryModel::Unknown.primary_pool(), None);
+    }
+
+    #[test]
+    fn memory_model_preserves_unavailable_and_unknown_inputs() {
+        let mut integrated = hardware_traits(true);
+        integrated.has_display_output = None;
+        let missing_dedicated = Reading::Unavailable(UnavailableReason::NoData);
+        // Known integrated trait still establishes the model without capacity.
+        assert_eq!(
+            MemoryModel::classify(&integrated, missing_dedicated),
             MemoryModel::Unified
         );
-        // Integrated GPU with a small dedicated carve-out and large shared pool.
         assert_eq!(
-            MemoryModel::classify(128 * 1024 * 1024, 16 * 1024 * 1024 * 1024),
-            MemoryModel::Unified
+            MemoryModel::classify(&AdapterTraits::default(), missing_dedicated),
+            MemoryModel::Unknown
         );
-        assert_eq!(MemoryModel::classify(0, 0), MemoryModel::Unified);
         assert_eq!(
-            MemoryModel::classify(8 * 1024 * 1024 * 1024, 0),
-            MemoryModel::Discrete
+            MemoryModel::classify(
+                &AdapterTraits::default(),
+                Reading::Value(8 * 1024 * 1024 * 1024)
+            ),
+            MemoryModel::Unknown
         );
-        assert_eq!(MemoryModel::Discrete.primary_pool(), MemoryPool::Dedicated);
-        assert_eq!(MemoryModel::Unified.primary_pool(), MemoryPool::Shared);
+        assert_eq!(MemoryModel::Unknown.label(), "Unknown");
+    }
+
+    #[test]
+    fn adapter_traits_distinguish_excluded_devices_from_paravirtualized_render_adapters() {
+        let software = AdapterTraits {
+            is_hardware: Some(false),
+            ..Default::default()
+        };
+        assert!(software.is_excluded_from_discovery());
+
+        let software_device = AdapterTraits {
+            is_software_device: Some(true),
+            ..Default::default()
+        };
+        assert!(software_device.is_excluded_from_discovery());
+
+        let indirect = AdapterTraits {
+            is_indirect_display_device: Some(true),
+            ..Default::default()
+        };
+        assert!(indirect.is_excluded_from_discovery());
+
+        let non_render = AdapterTraits {
+            is_render_supported: Some(false),
+            ..Default::default()
+        };
+        assert!(non_render.is_excluded_from_discovery());
+
+        let compute_only = AdapterTraits {
+            is_render_supported: Some(true),
+            is_compute_only: Some(true),
+            ..Default::default()
+        };
+        assert!(compute_only.is_excluded_from_discovery());
+
+        let paravirtualized_render = AdapterTraits {
+            is_hardware: Some(true),
+            is_paravirtualized: Some(true),
+            is_render_supported: Some(true),
+            ..Default::default()
+        };
+        assert!(!paravirtualized_render.is_excluded_from_discovery());
+        assert!(!paravirtualized_render.is_confirmed_physical_hardware());
+
+        let unknown = AdapterTraits::default();
+        assert!(!unknown.is_excluded_from_discovery());
+        assert!(!unknown.is_confirmed_physical_hardware());
+
+        let physical = hardware_traits(false);
+        assert!(physical.is_confirmed_physical_hardware());
+        assert!(!physical.is_excluded_from_discovery());
+    }
+
+    #[test]
+    fn primary_selection_deprioritizes_paravirtualized_render_adapter_behind_physical_hardware() {
+        let physical = descriptor_traits(
+            AdapterLuid::new(0, 1),
+            "Physical Integrated GPU",
+            ids(INTEL_VENDOR_ID, 1),
+            AdapterTraits {
+                is_hardware: Some(true),
+                is_integrated: Some(true),
+                is_paravirtualized: Some(false),
+                is_render_supported: Some(true),
+                has_display_output: Some(false),
+                ..Default::default()
+            },
+            false,
+            0,
+            16 * 1024 * 1024 * 1024,
+        );
+        let virtualized = descriptor_traits(
+            AdapterLuid::new(0, 2),
+            "Paravirtualized Discrete GPU",
+            ids(NVIDIA_VENDOR_ID, 2),
+            AdapterTraits {
+                is_hardware: Some(true),
+                is_integrated: Some(false),
+                is_paravirtualized: Some(true),
+                is_render_supported: Some(true),
+                has_display_output: Some(true),
+                ..Default::default()
+            },
+            false,
+            8 * 1024 * 1024 * 1024,
+            32 * 1024 * 1024 * 1024,
+        );
+        let adapters = vec![virtualized.clone(), physical.clone()];
+        let index = select_primary_index(&adapters).expect("a primary adapter");
+        assert_eq!(adapters[index].name, "Physical Integrated GPU");
+        assert_eq!(
+            compare_adapter_preference(&physical, &virtualized),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            select_primary_index(std::slice::from_ref(&virtualized)),
+            Some(0)
+        );
     }
 
     #[test]
@@ -999,7 +1655,10 @@ mod tests {
             snapshot.shared_used,
             Reading::Unavailable(UnavailableReason::NoData)
         );
-        assert_eq!(snapshot.descriptor.dedicated_total, 12 * 1024 * 1024 * 1024);
+        assert_eq!(
+            snapshot.descriptor.dedicated_total,
+            Reading::Value(12 * 1024 * 1024 * 1024)
+        );
         assert!(
             snapshot
                 .capability(Metric::AdapterCapacity, Source::Dxgi)
@@ -1110,7 +1769,10 @@ mod tests {
             ProcessData::Unavailable(UnavailableReason::NotImplemented),
             Vec::new(),
         );
-        assert_eq!(snapshot.descriptor.dedicated_total, 12 * 1024 * 1024 * 1024);
+        assert_eq!(
+            snapshot.descriptor.dedicated_total,
+            Reading::Value(12 * 1024 * 1024 * 1024)
+        );
         assert_eq!(
             snapshot.dedicated_used,
             Reading::Unavailable(UnavailableReason::CounterMissing)
@@ -1168,12 +1830,13 @@ mod tests {
 
     #[test]
     fn primary_selection_uses_discovery_flag_not_largest_memory() {
-        let primary = descriptor(
+        let primary = descriptor_traits(
             AdapterLuid::new(0, 0x16010),
             "Intel(R) UHD Graphics 770",
             ids(INTEL_VENDOR_ID, 0x4680),
+            hardware_traits(true),
             true,
-            0,
+            128 * 1024 * 1024,
             16 * 1024 * 1024 * 1024,
         );
         let larger = descriptor(
@@ -1189,14 +1852,10 @@ mod tests {
                 adapters: vec![larger, primary],
                 ignored_luids: Vec::new(),
                 diagnostics: Vec::new(),
+                selection_policy: PrimarySelectionPolicy::default(),
             },
             &empty_memory(),
-            |_| {
-                (
-                    ProcessData::Unavailable(UnavailableReason::NotImplemented),
-                    Vec::new(),
-                )
-            },
+            |_| AdapterPoll::processes_unavailable(UnavailableReason::NotImplemented),
         );
         assert_eq!(
             snapshot.primary_adapter().unwrap().name(),
@@ -1206,38 +1865,39 @@ mod tests {
     }
 
     #[test]
-    fn primary_falls_back_to_first_adapter_without_any_primary_flag() {
-        let first = descriptor(
+    fn primary_falls_back_to_policy_not_enumeration_order() {
+        let integrated = descriptor_traits(
             AdapterLuid::new(0, 1),
-            "First",
-            ids(AMD_VENDOR_ID, 1),
+            "Integrated",
+            ids(INTEL_VENDOR_ID, 1),
+            hardware_traits(true),
             false,
-            1024,
-            0,
+            128 * 1024 * 1024,
+            16 * 1024 * 1024 * 1024,
         );
-        let second = descriptor(
+        let discrete = descriptor(
             AdapterLuid::new(0, 2),
-            "Larger",
-            ids(AMD_VENDOR_ID, 2),
+            "Discrete",
+            ids(NVIDIA_VENDOR_ID, 2),
             false,
-            999_999,
-            0,
+            8 * 1024 * 1024 * 1024,
+            16 * 1024 * 1024 * 1024,
         );
         let snapshot = AppSnapshot::ready(vec![
             merge_adapter_snapshot(
-                first,
+                integrated,
                 &empty_memory(),
                 ProcessData::Unavailable(UnavailableReason::NotImplemented),
                 Vec::new(),
             ),
             merge_adapter_snapshot(
-                second,
+                discrete,
                 &empty_memory(),
                 ProcessData::Unavailable(UnavailableReason::NotImplemented),
                 Vec::new(),
             ),
         ]);
-        assert_eq!(snapshot.primary_adapter().unwrap().name(), "First");
+        assert_eq!(snapshot.primary_adapter().unwrap().name(), "Discrete");
     }
 
     #[test]
@@ -1254,9 +1914,14 @@ mod tests {
                 adapters: Vec::new(),
                 ignored_luids: Vec::new(),
                 diagnostics: vec![diagnostic.clone()],
+                selection_policy: PrimarySelectionPolicy::default(),
             },
             &empty_memory(),
-            |_| (ProcessData::Available(Vec::new()), Vec::new()),
+            |_| AdapterPoll {
+                processes: ProcessData::Available(Vec::new()),
+                diagnostics: Vec::new(),
+                nvml_device_metadata: None,
+            },
         );
         assert_eq!(snapshot.state, AppState::NoAdapters(diagnostic));
         assert!(snapshot.primary_adapter().is_none());
@@ -1266,10 +1931,11 @@ mod tests {
     #[test]
     fn unified_adapter_uses_shared_pool_as_primary_metric() {
         let luid = AdapterLuid::new(0, 0x16010);
-        let descriptor = descriptor(
+        let descriptor = descriptor_traits(
             luid,
             "Intel(R) UHD Graphics 770",
             ids(INTEL_VENDOR_ID, 0x4680),
+            hardware_traits(true),
             true,
             128 * 1024 * 1024,
             16 * 1024 * 1024 * 1024,
@@ -1289,12 +1955,335 @@ mod tests {
             Vec::new(),
         );
         assert_eq!(snapshot.memory_model(), MemoryModel::Unified);
-        assert_eq!(snapshot.primary_pool(), MemoryPool::Shared);
+        assert_eq!(snapshot.primary_pool(), Some(MemoryPool::Shared));
         assert_eq!(
             snapshot.primary_used(),
             Reading::Value(2 * 1024 * 1024 * 1024)
         );
-        assert_eq!(snapshot.primary_total(), 16 * 1024 * 1024 * 1024);
+        assert_eq!(
+            snapshot.primary_total(),
+            Reading::Value(16 * 1024 * 1024 * 1024)
+        );
+        // The valid dedicated carve-out remains available independently.
+        assert_eq!(snapshot.dedicated_used, Reading::Value(64 * 1024 * 1024));
+        assert_eq!(
+            snapshot.dedicated_capacity.total,
+            Reading::Value(128 * 1024 * 1024)
+        );
+    }
+
+    #[test]
+    fn capacity_semantics_never_mix_nvml_total_with_pdh_usage() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+        let luid = AdapterLuid::new(0, 0x14C41);
+        let dxgi_total = 8 * GIB - 239 * MIB;
+        let nvml_total = 8 * GIB - 4 * MIB;
+        let usage = dxgi_total + 100 * MIB;
+        let descriptor = descriptor(
+            luid,
+            "NVIDIA GeForce RTX 4060 Ti",
+            ids(NVIDIA_VENDOR_ID, 0x2803),
+            true,
+            dxgi_total,
+            16 * GIB,
+        );
+        let mut memory = empty_memory();
+        memory.adapters.insert(
+            luid,
+            AdapterMemoryReading {
+                dedicated_used: Reading::Value(usage),
+                shared_used: Reading::Value(512 * MIB),
+            },
+        );
+        let metadata = NvmlDeviceMetadata::current(nvml_total);
+        let snapshot = merge_adapter_snapshot_with_metadata(
+            descriptor,
+            &memory,
+            ProcessData::Unavailable(UnavailableReason::NotImplemented),
+            Vec::new(),
+            Some(metadata),
+        );
+        assert_eq!(
+            snapshot.dedicated_capacity,
+            Capacity::dxgi_dedicated(Reading::Value(dxgi_total))
+        );
+        assert_eq!(snapshot.primary_total(), Reading::Value(dxgi_total));
+        assert_eq!(snapshot.primary_used(), Reading::Value(usage));
+        assert!(usage > dxgi_total && usage < nvml_total);
+        assert_eq!(snapshot.nvml_device_metadata, Some(metadata));
+        assert_eq!(
+            snapshot.shared_capacity,
+            Capacity::dxgi_shared(Reading::Value(16 * GIB))
+        );
+        assert!(
+            snapshot
+                .capability(Metric::AdapterCapacity, Source::Dxgi)
+                .unwrap()
+                .is_available()
+        );
+        assert!(
+            snapshot
+                .capability(Metric::AdapterCapacity, Source::Nvml)
+                .is_none()
+        );
+        assert!(
+            snapshot
+                .capability(Metric::DeviceTotalMetadata, Source::Nvml)
+                .unwrap()
+                .is_available()
+        );
+    }
+
+    #[test]
+    fn usage_above_both_dxgi_and_nvml_total_uses_dxgi_capacity() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+        let luid = AdapterLuid::new(0, 0x14C41);
+        let dxgi_total = 8 * GIB - 239 * MIB;
+        let nvml_total = 8 * GIB - 4 * MIB;
+        let usage = nvml_total + 512 * MIB;
+        let descriptor = descriptor(
+            luid,
+            "NVIDIA GeForce RTX 4060 Ti",
+            ids(NVIDIA_VENDOR_ID, 0x2803),
+            true,
+            dxgi_total,
+            16 * GIB,
+        );
+        let mut memory = empty_memory();
+        memory.adapters.insert(
+            luid,
+            AdapterMemoryReading {
+                dedicated_used: Reading::Value(usage),
+                shared_used: Reading::Value(0),
+            },
+        );
+        let snapshot = merge_adapter_snapshot_with_metadata(
+            descriptor,
+            &memory,
+            ProcessData::Unavailable(UnavailableReason::NotImplemented),
+            Vec::new(),
+            Some(NvmlDeviceMetadata::current(nvml_total)),
+        );
+        assert_eq!(snapshot.primary_total(), Reading::Value(dxgi_total));
+        assert_eq!(snapshot.primary_used(), Reading::Value(usage));
+        assert!(usage > nvml_total);
+    }
+
+    #[test]
+    fn missing_dxgi_dedicated_capacity_does_not_substitute_nvml_total() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let luid = AdapterLuid::new(0, 0x14C41);
+        let nvml_total = 8 * GIB - 4 * 1024 * 1024;
+        let descriptor = AdapterDescriptor::new(
+            luid,
+            StableAdapterKey {
+                vendor_id: NVIDIA_VENDOR_ID,
+                device_id: 0x2803,
+                subsys_id: 0x40FA_1458,
+                name: String::new(),
+                occurrence_index: 0,
+            },
+            "NVIDIA GeForce RTX 4060 Ti",
+            ids(NVIDIA_VENDOR_ID, 0x2803),
+            hardware_traits(false),
+            true,
+            AdapterTotals::new(
+                Reading::Unavailable(UnavailableReason::NoData),
+                Reading::Value(16 * GIB),
+            ),
+        );
+        let mut memory = empty_memory();
+        memory.adapters.insert(
+            luid,
+            AdapterMemoryReading {
+                dedicated_used: Reading::Value(3 * GIB),
+                shared_used: Reading::Value(0),
+            },
+        );
+        let metadata = NvmlDeviceMetadata::current(nvml_total);
+        let snapshot = merge_adapter_snapshot_with_metadata(
+            descriptor,
+            &memory,
+            ProcessData::Unavailable(UnavailableReason::NotImplemented),
+            Vec::new(),
+            Some(metadata),
+        );
+        assert_eq!(snapshot.display_pool(), MemoryPool::Dedicated);
+        assert_eq!(
+            snapshot.primary_total(),
+            Reading::Unavailable(UnavailableReason::NoData)
+        );
+        assert_eq!(snapshot.primary_used(), Reading::Value(3 * GIB));
+        assert_eq!(snapshot.nvml_device_metadata, Some(metadata));
+        assert!(
+            !snapshot
+                .capability(Metric::AdapterCapacity, Source::Dxgi)
+                .unwrap()
+                .is_available()
+        );
+        assert!(
+            snapshot
+                .capability(Metric::DeviceTotalMetadata, Source::Nvml)
+                .unwrap()
+                .is_available()
+        );
+    }
+
+    #[test]
+    fn nvml_unavailable_keeps_dxgi_gauge_and_marks_metadata_unavailable() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let luid = AdapterLuid::new(0, 0x14C41);
+        let descriptor = descriptor(
+            luid,
+            "NVIDIA GeForce RTX 4060 Ti",
+            ids(NVIDIA_VENDOR_ID, 0x2803),
+            true,
+            8 * GIB,
+            16 * GIB,
+        );
+        let mut memory = empty_memory();
+        memory.adapters.insert(
+            luid,
+            AdapterMemoryReading {
+                dedicated_used: Reading::Value(3 * GIB),
+                shared_used: Reading::Value(0),
+            },
+        );
+        let metadata = NvmlDeviceMetadata::unavailable();
+        let snapshot = merge_adapter_snapshot_with_metadata(
+            descriptor,
+            &memory,
+            ProcessData::Unavailable(UnavailableReason::NotImplemented),
+            Vec::new(),
+            Some(metadata),
+        );
+        assert_eq!(snapshot.primary_total(), Reading::Value(8 * GIB));
+        assert_eq!(snapshot.primary_used(), Reading::Value(3 * GIB));
+        assert_eq!(
+            snapshot.nvml_device_metadata.unwrap().freshness,
+            MetadataFreshness::Unavailable
+        );
+        assert!(
+            !snapshot
+                .capability(Metric::DeviceTotalMetadata, Source::Nvml)
+                .unwrap()
+                .is_available()
+        );
+    }
+
+    #[test]
+    fn zero_usage_remains_a_valid_reading() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let luid = AdapterLuid::new(0, 0x14C41);
+        let descriptor = descriptor(
+            luid,
+            "NVIDIA GeForce RTX 4060 Ti",
+            ids(NVIDIA_VENDOR_ID, 0x2803),
+            true,
+            8 * GIB,
+            16 * GIB,
+        );
+        let mut memory = empty_memory();
+        memory.adapters.insert(
+            luid,
+            AdapterMemoryReading {
+                dedicated_used: Reading::Value(0),
+                shared_used: Reading::Value(0),
+            },
+        );
+        let snapshot = merge_adapter_snapshot(
+            descriptor,
+            &memory,
+            ProcessData::Unavailable(UnavailableReason::NotImplemented),
+            Vec::new(),
+        );
+        assert_eq!(snapshot.primary_used(), Reading::Value(0));
+        assert!(snapshot.primary_used().is_available());
+        assert!(
+            snapshot
+                .capability(Metric::DedicatedUsage, Source::PdhAdapterMemory)
+                .unwrap()
+                .is_available()
+        );
+    }
+
+    #[test]
+    fn missing_capacity_is_unknown_and_not_zero_or_discrete() {
+        let missing = Reading::Unavailable(UnavailableReason::NoData);
+        let descriptor = AdapterDescriptor::new(
+            AdapterLuid::new(0, 1),
+            StableAdapterKey {
+                vendor_id: AMD_VENDOR_ID,
+                device_id: 1,
+                subsys_id: 1,
+                name: String::new(),
+                occurrence_index: 0,
+            },
+            "Unknown GPU",
+            ids(AMD_VENDOR_ID, 1),
+            AdapterTraits::default(),
+            false,
+            AdapterTotals::new(missing, missing),
+        );
+        assert_eq!(descriptor.memory_model, MemoryModel::Unknown);
+        let snapshot = merge_adapter_snapshot(
+            descriptor,
+            &empty_memory(),
+            ProcessData::Unavailable(UnavailableReason::NotImplemented),
+            Vec::new(),
+        );
+        assert_eq!(snapshot.memory_model(), MemoryModel::Unknown);
+        assert_eq!(snapshot.display_pool(), MemoryPool::Dedicated);
+        assert_eq!(
+            snapshot.primary_total(),
+            Reading::Unavailable(UnavailableReason::NoData)
+        );
+        assert!(
+            !snapshot
+                .capability(Metric::AdapterCapacity, Source::Dxgi)
+                .unwrap()
+                .is_available()
+        );
+    }
+
+    #[test]
+    fn unknown_model_with_dedicated_data_does_not_hide_dedicated_pool() {
+        let luid = AdapterLuid::new(0, 1);
+        let descriptor = descriptor_traits(
+            luid,
+            "Unknown GPU",
+            ids(0x1234, 0x5678),
+            AdapterTraits::default(),
+            true,
+            8 * 1024 * 1024 * 1024,
+            32 * 1024 * 1024 * 1024,
+        );
+        let mut memory = empty_memory();
+        memory.adapters.insert(
+            luid,
+            AdapterMemoryReading {
+                dedicated_used: Reading::Value(1024 * 1024 * 1024),
+                shared_used: Reading::Value(3 * 1024 * 1024 * 1024),
+            },
+        );
+        let snapshot = merge_adapter_snapshot(
+            descriptor,
+            &memory,
+            ProcessData::Unavailable(UnavailableReason::NotImplemented),
+            Vec::new(),
+        );
+        assert_eq!(snapshot.memory_model(), MemoryModel::Unknown);
+        assert_eq!(snapshot.primary_pool(), None);
+        assert_eq!(snapshot.display_pool(), MemoryPool::Dedicated);
+        assert_eq!(snapshot.primary_used(), Reading::Value(1024 * 1024 * 1024));
+        assert_eq!(
+            snapshot.primary_total(),
+            Reading::Value(8 * 1024 * 1024 * 1024)
+        );
+        // Shared remains a separate independent reading.
+        assert_eq!(snapshot.shared_used, Reading::Value(3 * 1024 * 1024 * 1024));
     }
 
     #[test]

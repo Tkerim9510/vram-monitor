@@ -5,23 +5,46 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::mem::size_of;
+use std::sync::OnceLock;
 
+use windows::Wdk::Graphics::Direct3D::{
+    D3DKMT_ADAPTERTYPE, D3DKMT_CLOSEADAPTER, D3DKMT_OPENADAPTERFROMLUID, D3DKMT_QUERYADAPTERINFO,
+    D3DKMTCloseAdapter, D3DKMTOpenAdapterFromLuid, D3DKMTQueryAdapterInfo, KMTQAITYPE_ADAPTERTYPE,
+};
+use windows::Win32::Foundation::{FreeLibrary, HMODULE, LUID};
+use windows::Win32::Graphics::DXCore::{
+    DXCoreAdapterProperty, IDXCoreAdapter, IDXCoreAdapterFactory, IsDetachable, IsHardware,
+    IsIntegrated,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND, IDXGIFactory1,
+};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows::Win32::System::Performance::{
     PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_LARGE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
     PdhOpenQueryW,
 };
-use windows::core::{PCWSTR, PWSTR, w};
+use windows::core::{HRESULT, PCSTR, PCWSTR, PWSTR, w};
 
 use crate::error::{Backend, Diagnostic, DiagnosticCategory, DiagnosticId, ErrorCode};
 use crate::model::{
-    AdapterDescriptor, AdapterIds, AdapterLuid, AdapterMemoryReading, DiscoveryResult,
-    MemoryReadings, StableAdapterKey, UnavailableReason, parse_adapter_instance,
-    parse_process_instance,
+    AdapterDescriptor, AdapterIds, AdapterLuid, AdapterMemoryReading, AdapterTotals, AdapterTraits,
+    DiscoveryResult, MemoryReadings, PrimarySelectionPolicy, Reading, StableAdapterKey,
+    UnavailableReason, parse_adapter_instance, parse_process_instance, select_primary_index,
 };
+
+const ADAPTERTYPE_RENDER_SUPPORTED: u32 = 1 << 0;
+const ADAPTERTYPE_DISPLAY_SUPPORTED: u32 = 1 << 1;
+const ADAPTERTYPE_SOFTWARE_DEVICE: u32 = 1 << 2;
+const ADAPTERTYPE_HYBRID_DISCRETE: u32 = 1 << 4;
+const ADAPTERTYPE_HYBRID_INTEGRATED: u32 = 1 << 5;
+const ADAPTERTYPE_INDIRECT_DISPLAY_DEVICE: u32 = 1 << 6;
+const ADAPTERTYPE_PARAVIRTUALIZED: u32 = 1 << 7;
+const ADAPTERTYPE_DETACHABLE: u32 = 1 << 10;
+const ADAPTERTYPE_COMPUTE_ONLY: u32 = 1 << 11;
 
 const MAX_ADAPTERS: u32 = 64;
 const MAX_PDH_BUFFER_BYTES: u32 = 16 * 1024 * 1024;
@@ -36,8 +59,111 @@ const PDH_INVALID_PATH: u32 = 0xC000_0BC4;
 const GPU_PROCESS_MEMORY_PATH: PCWSTR = w!("\\GPU Process Memory(*)\\Dedicated Usage");
 const GPU_ADAPTER_DEDICATED_PATH: PCWSTR = w!("\\GPU Adapter Memory(*)\\Dedicated Usage");
 const GPU_ADAPTER_SHARED_PATH: PCWSTR = w!("\\GPU Adapter Memory(*)\\Shared Usage");
+const DXCORE_DLL_NAME: PCWSTR = w!("dxcore.dll");
+const DXCORE_CREATE_ADAPTER_FACTORY_SYMBOL: PCSTR =
+    PCSTR(c"DXCoreCreateAdapterFactory".as_ptr() as *const u8);
 
-/// Raw adapter data captured from DXGI, kept plain so discovery logic is testable.
+/// `DXCoreCreateAdapterFactory` is resolved dynamically instead of through a
+/// static `dxcore.dll` import so the executable still starts on Windows
+/// versions where DXCore is unavailable. DXGI/D3DKMT discovery remains the
+/// fallback.
+type DxCoreCreateAdapterFactoryFn =
+    unsafe extern "system" fn(*const windows::core::GUID, *mut *mut core::ffi::c_void) -> HRESULT;
+
+struct DxCoreApi {
+    // Kept loaded for the lifetime of the process because the cached function
+    // pointer must remain valid across polling rediscovery passes.
+    _module: HMODULE,
+    create_factory: DxCoreCreateAdapterFactoryFn,
+}
+
+// SAFETY: `DxCoreApi` only carries a process-wide module handle and an
+// immutable function pointer resolved from system32; both are safe to share.
+unsafe impl Send for DxCoreApi {}
+unsafe impl Sync for DxCoreApi {}
+
+impl DxCoreApi {
+    fn create_factory(&self) -> Option<IDXCoreAdapterFactory> {
+        let mut raw_factory: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            (self.create_factory)(
+                &<IDXCoreAdapterFactory as windows::core::Interface>::IID,
+                &mut raw_factory,
+            )
+        };
+        hr.ok().ok()?;
+        // SAFETY: A successful HRESULT guarantees `raw_factory` is a valid
+        // interface pointer for the requested IID and transfers ownership.
+        unsafe { windows::core::imp::from_abi(raw_factory) }.ok()
+    }
+}
+
+fn resolve_dxcore_api_with(
+    load: impl FnOnce() -> Option<HMODULE>,
+    lookup: impl FnOnce(HMODULE) -> Option<DxCoreCreateAdapterFactoryFn>,
+    unload: impl FnOnce(HMODULE),
+) -> Option<DxCoreApi> {
+    let module = load()?;
+    let Some(create_factory) = lookup(module) else {
+        unload(module);
+        return None;
+    };
+    Some(DxCoreApi {
+        _module: module,
+        create_factory,
+    })
+}
+
+fn load_dxcore_library() -> Option<HMODULE> {
+    unsafe { LoadLibraryExW(DXCORE_DLL_NAME, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()
+}
+
+fn lookup_dxcore_create_factory(module: HMODULE) -> Option<DxCoreCreateAdapterFactoryFn> {
+    let proc = unsafe { GetProcAddress(module, DXCORE_CREATE_ADAPTER_FACTORY_SYMBOL) }?;
+    // SAFETY: The resolved export has the documented DXCore C ABI, and the
+    // module stays loaded for the process lifetime once cached.
+    Some(unsafe {
+        std::mem::transmute::<unsafe extern "system" fn() -> isize, DxCoreCreateAdapterFactoryFn>(
+            proc,
+        )
+    })
+}
+
+fn unload_dxcore_library(module: HMODULE) {
+    unsafe {
+        let _ = FreeLibrary(module);
+    }
+}
+
+fn load_dxcore_api() -> Option<DxCoreApi> {
+    resolve_dxcore_api_with(
+        load_dxcore_library,
+        lookup_dxcore_create_factory,
+        unload_dxcore_library,
+    )
+}
+
+fn cached_dxcore_api(
+    slot: &OnceLock<Option<DxCoreApi>>,
+    resolve: impl FnOnce() -> Option<DxCoreApi>,
+) -> Option<&DxCoreApi> {
+    slot.get_or_init(resolve).as_ref()
+}
+
+static DXCORE_API: OnceLock<Option<DxCoreApi>> = OnceLock::new();
+
+fn dxcore_api() -> Option<&'static DxCoreApi> {
+    cached_dxcore_api(&DXCORE_API, load_dxcore_api)
+}
+
+/// Raw adapter data captured from native Windows adapter APIs, kept plain so
+/// discovery and selection logic is testable without hardware.
+///
+/// Remote-session state is intentionally absent: `DXGI_ADAPTER_FLAG_REMOTE` is
+/// reserved and always zero, and no documented per-adapter API reliably marks
+/// an adapter as "remote". Software and indirect-display adapters are detected
+/// through separate documented traits, and RDP session state never excludes an
+/// otherwise usable rendering adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawAdapterDesc {
     pub luid: AdapterLuid,
@@ -46,9 +172,10 @@ pub struct RawAdapterDesc {
     pub device_id: u32,
     pub subsys_id: u32,
     pub revision: u32,
-    pub dedicated_video_memory: u64,
-    pub shared_system_memory: u64,
+    pub dedicated_video_memory: Reading<u64>,
+    pub shared_system_memory: Reading<u64>,
     pub is_software: bool,
+    pub traits: AdapterTraits,
 }
 
 fn decode_description(description: &[u16]) -> String {
@@ -65,30 +192,66 @@ fn fallback_adapter_name(vendor_id: u32, device_id: u32) -> String {
     format!("Display adapter 0x{vendor_id:04X}:0x{device_id:04X}")
 }
 
-/// Pure adapter construction from raw descriptor data: filters software
-/// adapters, classifies vendors, derives memory model and stable keys, and
-/// marks only the first hardware adapter in enumeration order as primary.
+/// Pure adapter construction from raw descriptor data: filters software,
+/// indirect-display, and non-render adapters while retaining paravirtualized
+/// render adapters, classifies vendors and memory models from explicit
+/// characteristics, assigns deterministic stable keys, retains every supported
+/// adapter in the inventory, and selects one primary using
+/// [`PrimarySelectionPolicy`].
 pub fn build_discovery(
     raw_adapters: Vec<RawAdapterDesc>,
     mut diagnostics: Vec<Diagnostic>,
 ) -> DiscoveryResult {
-    let mut result = DiscoveryResult::default();
-    let mut occurrences: BTreeMap<(u32, u32, u32, String), u32> = BTreeMap::new();
-
+    let mut result = DiscoveryResult {
+        selection_policy: PrimarySelectionPolicy::default(),
+        ..DiscoveryResult::default()
+    };
+    let mut hardware = Vec::new();
     for raw in raw_adapters {
-        if raw.is_software {
+        if raw.is_software || raw.traits.is_excluded_from_discovery() {
             result.ignored_luids.push(raw.luid);
             continue;
         }
-        let name = if raw.description.trim().is_empty() {
-            fallback_adapter_name(raw.vendor_id, raw.device_id)
-        } else {
-            raw.description.trim().to_string()
-        };
-        let key = (raw.vendor_id, raw.device_id, raw.subsys_id, name.clone());
-        let occurrence_index = *occurrences.get(&key).unwrap_or(&0);
-        occurrences.insert(key, occurrence_index + 1);
+        hardware.push(raw);
+    }
+    result.ignored_luids.sort();
+    result.ignored_luids.dedup();
 
+    let prepared: Vec<(RawAdapterDesc, String)> = hardware
+        .into_iter()
+        .map(|raw| {
+            let name = if raw.description.trim().is_empty() {
+                fallback_adapter_name(raw.vendor_id, raw.device_id)
+            } else {
+                raw.description.trim().to_string()
+            };
+            (raw, name)
+        })
+        .collect();
+
+    // Occurrence indexes for identical adapters are assigned by LUID order,
+    // not enumeration order, so rediscovery stays deterministic.
+    let mut occurrence_tables: BTreeMap<(u32, u32, u32, String), BTreeMap<AdapterLuid, u32>> =
+        BTreeMap::new();
+    for (raw, name) in &prepared {
+        occurrence_tables
+            .entry((raw.vendor_id, raw.device_id, raw.subsys_id, name.clone()))
+            .or_default()
+            .insert(raw.luid, 0);
+    }
+    for by_luid in occurrence_tables.values_mut() {
+        for (index, (_, slot)) in by_luid.iter_mut().enumerate() {
+            *slot = index as u32;
+        }
+    }
+
+    for (raw, name) in prepared {
+        let key = (raw.vendor_id, raw.device_id, raw.subsys_id, name.clone());
+        let occurrence_index = occurrence_tables
+            .get(&key)
+            .and_then(|by_luid| by_luid.get(&raw.luid))
+            .copied()
+            .unwrap_or(0);
         let ids = AdapterIds {
             vendor_id: raw.vendor_id,
             device_id: raw.device_id,
@@ -107,11 +270,17 @@ pub fn build_discovery(
             stable_key,
             name,
             ids,
-            result.adapters.is_empty(),
-            raw.dedicated_video_memory,
-            raw.shared_system_memory,
+            raw.traits,
+            false,
+            AdapterTotals::new(raw.dedicated_video_memory, raw.shared_system_memory),
         );
         result.adapters.push(descriptor);
+    }
+    result
+        .adapters
+        .sort_by(|a, b| a.stable_key.cmp(&b.stable_key));
+    if let Some(index) = select_primary_index(&result.adapters) {
+        result.adapters[index].is_primary = true;
     }
 
     if result.adapters.is_empty() && diagnostics.is_empty() {
@@ -138,7 +307,103 @@ fn dxgi_diagnostic(operation: &str, error: &windows::core::Error, message: Strin
     .with_retryable(true)
 }
 
-/// Enumerates display adapters through a fresh DXGI factory on every pass.
+fn dxcore_bool(adapter: &IDXCoreAdapter, property: DXCoreAdapterProperty) -> Option<bool> {
+    unsafe {
+        if !adapter.IsPropertySupported(property) {
+            return None;
+        }
+        if adapter.GetPropertySize(property).ok()? != 1 {
+            return None;
+        }
+        let mut value = 0u8;
+        adapter
+            .GetProperty(
+                property,
+                1,
+                (&mut value as *mut u8).cast::<core::ffi::c_void>(),
+            )
+            .ok()?;
+        Some(value != 0)
+    }
+}
+
+fn query_dxcore_traits(
+    factory: Option<&IDXCoreAdapterFactory>,
+    luid: AdapterLuid,
+) -> AdapterTraits {
+    let mut traits = AdapterTraits::default();
+    let Some(factory) = factory else {
+        return traits;
+    };
+    let native_luid = LUID {
+        LowPart: luid.low,
+        HighPart: luid.high as i32,
+    };
+    let adapter: IDXCoreAdapter = match unsafe { factory.GetAdapterByLuid(&native_luid) } {
+        Ok(adapter) => adapter,
+        Err(_) => return traits,
+    };
+    traits.is_hardware = dxcore_bool(&adapter, IsHardware);
+    traits.is_integrated = dxcore_bool(&adapter, IsIntegrated);
+    traits.is_detachable = dxcore_bool(&adapter, IsDetachable);
+    traits
+}
+
+fn query_kmt_adapter_type(luid: AdapterLuid) -> Option<u32> {
+    unsafe {
+        let mut open = D3DKMT_OPENADAPTERFROMLUID {
+            AdapterLuid: LUID {
+                LowPart: luid.low,
+                HighPart: luid.high as i32,
+            },
+            hAdapter: 0,
+        };
+        if D3DKMTOpenAdapterFromLuid(&mut open).0 != 0 {
+            return None;
+        }
+        let mut adapter_type = D3DKMT_ADAPTERTYPE::default();
+        let mut query = D3DKMT_QUERYADAPTERINFO {
+            hAdapter: open.hAdapter,
+            Type: KMTQAITYPE_ADAPTERTYPE,
+            pPrivateDriverData: (&mut adapter_type as *mut D3DKMT_ADAPTERTYPE)
+                .cast::<core::ffi::c_void>(),
+            PrivateDriverDataSize: size_of::<D3DKMT_ADAPTERTYPE>() as u32,
+        };
+        let status = D3DKMTQueryAdapterInfo(&mut query);
+        let close = D3DKMT_CLOSEADAPTER {
+            hAdapter: open.hAdapter,
+        };
+        let _ = D3DKMTCloseAdapter(&close);
+        (status.0 == 0).then_some(adapter_type.Anonymous.Value)
+    }
+}
+
+fn merge_kmt_traits(traits: &mut AdapterTraits, adapter_type: u32) {
+    let has = |mask: u32| (adapter_type & mask) != 0;
+    traits.is_render_supported = Some(has(ADAPTERTYPE_RENDER_SUPPORTED));
+    traits.is_display_supported = Some(has(ADAPTERTYPE_DISPLAY_SUPPORTED));
+    traits.is_software_device = Some(has(ADAPTERTYPE_SOFTWARE_DEVICE));
+    traits.is_hybrid_discrete = Some(has(ADAPTERTYPE_HYBRID_DISCRETE));
+    traits.is_hybrid_integrated = Some(has(ADAPTERTYPE_HYBRID_INTEGRATED));
+    traits.is_indirect_display_device = Some(has(ADAPTERTYPE_INDIRECT_DISPLAY_DEVICE));
+    traits.is_paravirtualized = Some(has(ADAPTERTYPE_PARAVIRTUALIZED));
+    traits.is_compute_only = Some(has(ADAPTERTYPE_COMPUTE_ONLY));
+    traits.is_detachable =
+        Some(traits.is_detachable.unwrap_or(false) || has(ADAPTERTYPE_DETACHABLE));
+}
+
+fn query_has_display_output(
+    adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1,
+) -> Option<bool> {
+    match unsafe { adapter.EnumOutputs(0) } {
+        Ok(_) => Some(true),
+        Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => Some(false),
+        Err(_) => None,
+    }
+}
+
+/// Enumerates display adapters through a fresh DXGI factory on every pass and
+/// enriches each adapter with native Windows identity/type characteristics.
 pub fn discover_adapters() -> DiscoveryResult {
     let mut raw_adapters = Vec::new();
     let mut diagnostics = Vec::new();
@@ -154,9 +419,12 @@ pub fn discover_adapters() -> DiscoveryResult {
                 adapters: Vec::new(),
                 ignored_luids: Vec::new(),
                 diagnostics,
+                selection_policy: PrimarySelectionPolicy::default(),
             };
         }
     };
+    let dxcore_factory: Option<IDXCoreAdapterFactory> =
+        dxcore_api().and_then(|api| api.create_factory());
 
     let software_flag = DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32;
     for index in 0..MAX_ADAPTERS {
@@ -183,16 +451,23 @@ pub fn discover_adapters() -> DiscoveryResult {
                 continue;
             }
         };
+        let luid = AdapterLuid::new(desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart);
+        let mut traits = query_dxcore_traits(dxcore_factory.as_ref(), luid);
+        if let Some(adapter_type) = query_kmt_adapter_type(luid) {
+            merge_kmt_traits(&mut traits, adapter_type);
+        }
+        traits.has_display_output = query_has_display_output(&adapter);
         raw_adapters.push(RawAdapterDesc {
-            luid: AdapterLuid::new(desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart),
+            luid,
             description: decode_description(&desc.Description),
             vendor_id: desc.VendorId,
             device_id: desc.DeviceId,
             subsys_id: desc.SubSysId,
             revision: desc.Revision,
-            dedicated_video_memory: desc.DedicatedVideoMemory as u64,
-            shared_system_memory: desc.SharedSystemMemory as u64,
+            dedicated_video_memory: Reading::Value(desc.DedicatedVideoMemory as u64),
+            shared_system_memory: Reading::Value(desc.SharedSystemMemory as u64),
             is_software: (desc.Flags & software_flag) != 0,
+            traits,
         });
     }
 
@@ -709,6 +984,34 @@ fn pdh_error(operation: &str, status: u32) -> String {
 mod tests {
     use super::*;
     use crate::model::{MemoryModel, Vendor};
+    use std::cell::Cell;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    unsafe extern "system" fn fake_dxcore_create_factory(
+        _riid: *const windows::core::GUID,
+        ppv_factory: *mut *mut core::ffi::c_void,
+    ) -> HRESULT {
+        if !ppv_factory.is_null() {
+            unsafe {
+                *ppv_factory = std::ptr::null_mut();
+            }
+        }
+        HRESULT(0)
+    }
+
+    fn fake_module_handle() -> HMODULE {
+        HMODULE(std::ptr::NonNull::<u8>::dangling().as_ptr().cast())
+    }
+
+    fn hardware_traits(is_integrated: bool, has_output: Option<bool>) -> AdapterTraits {
+        AdapterTraits {
+            is_hardware: Some(true),
+            is_integrated: Some(is_integrated),
+            has_display_output: has_output,
+            ..Default::default()
+        }
+    }
 
     fn raw(
         luid_low: u32,
@@ -726,10 +1029,57 @@ mod tests {
             device_id,
             subsys_id: 0x40FA_1458,
             revision: 0xA1,
-            dedicated_video_memory: dedicated,
-            shared_system_memory: shared,
+            dedicated_video_memory: Reading::Value(dedicated),
+            shared_system_memory: Reading::Value(shared),
             is_software,
+            traits: AdapterTraits {
+                is_hardware: Some(!is_software),
+                is_integrated: Some(false),
+                has_display_output: Some(true),
+                ..Default::default()
+            },
         }
+    }
+
+    fn raw_integrated(
+        luid_low: u32,
+        name: &str,
+        vendor_id: u32,
+        device_id: u32,
+        dedicated: u64,
+        shared: u64,
+        has_output: Option<bool>,
+    ) -> RawAdapterDesc {
+        let mut raw = raw(
+            luid_low, name, vendor_id, device_id, dedicated, shared, false,
+        );
+        raw.traits = hardware_traits(true, has_output);
+        raw
+    }
+
+    fn raw_with_traits(
+        luid_low: u32,
+        name: &str,
+        vendor_id: u32,
+        device_id: u32,
+        dedicated: u64,
+        shared: u64,
+        traits: AdapterTraits,
+    ) -> RawAdapterDesc {
+        let mut raw = raw(
+            luid_low, name, vendor_id, device_id, dedicated, shared, false,
+        );
+        raw.traits = traits;
+        raw
+    }
+
+    fn primary_name(result: &DiscoveryResult) -> &str {
+        result
+            .adapters
+            .iter()
+            .find(|adapter| adapter.is_primary)
+            .map(|adapter| adapter.name.as_str())
+            .expect("a primary adapter")
     }
 
     #[test]
@@ -750,18 +1100,18 @@ mod tests {
                     "AMD Radeon RX 7700 XT",
                     0x1002,
                     0x7480,
-                    12 * 1024 * 1024 * 1024,
-                    16 * 1024 * 1024 * 1024,
+                    12 * GIB,
+                    16 * GIB,
                     false,
                 ),
-                raw(
+                raw_integrated(
                     0x0001_6010,
                     "Intel(R) UHD Graphics 770",
                     0x8086,
                     0x4680,
                     128 * 1024 * 1024,
-                    16 * 1024 * 1024 * 1024,
-                    false,
+                    16 * GIB,
+                    Some(true),
                 ),
             ],
             Vec::new(),
@@ -777,8 +1127,8 @@ mod tests {
         assert_eq!(amd.ids.subsys_id, 0x40FA_1458);
         assert_eq!(amd.ids.revision, 0xA1);
         assert_eq!(amd.luid, AdapterLuid::new(0, 0x14C41));
-        assert_eq!(amd.dedicated_total, 12 * 1024 * 1024 * 1024);
-        assert_eq!(amd.shared_total, 16 * 1024 * 1024 * 1024);
+        assert_eq!(amd.dedicated_total, Reading::Value(12 * GIB));
+        assert_eq!(amd.shared_total, Reading::Value(16 * GIB));
         assert_eq!(amd.memory_model, MemoryModel::Discrete);
         assert!(amd.is_primary);
         assert_eq!(amd.stable_key.occurrence_index, 0);
@@ -790,52 +1140,383 @@ mod tests {
         assert_eq!(intel.memory_model, MemoryModel::Unified);
         assert!(!intel.is_primary);
         assert!(result.diagnostics.is_empty());
+        assert_eq!(
+            result.selection_policy,
+            PrimarySelectionPolicy::PhysicalThenDiscreteThenDisplayAttachedThenStableKey
+        );
     }
 
     #[test]
-    fn discovery_primary_is_first_hardware_adapter_not_largest() {
-        let result = build_discovery(
+    fn discovery_primary_prefers_discrete_over_earlier_integrated_vendor_pairs() {
+        let intel_then_nvidia = build_discovery(
             vec![
-                raw(
+                raw_integrated(
                     0x16010,
                     "Intel(R) UHD Graphics 770",
                     0x8086,
                     0x4680,
-                    0,
-                    16 * 1024 * 1024 * 1024,
-                    false,
+                    128 * 1024 * 1024,
+                    16 * GIB,
+                    Some(true),
                 ),
-                raw(
+                raw_with_traits(
                     0x14C41,
                     "NVIDIA GeForce RTX 4060 Ti",
                     0x10DE,
                     0x2803,
-                    8 * 1024 * 1024 * 1024,
-                    16 * 1024 * 1024 * 1024,
+                    8 * GIB,
+                    32 * GIB,
+                    hardware_traits(false, Some(false)),
+                ),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(
+            primary_name(&intel_then_nvidia),
+            "NVIDIA GeForce RTX 4060 Ti"
+        );
+        assert_eq!(intel_then_nvidia.adapters.len(), 2);
+
+        let nvidia_then_intel = build_discovery(
+            vec![
+                raw_with_traits(
+                    0x14C41,
+                    "NVIDIA GeForce RTX 4060 Ti",
+                    0x10DE,
+                    0x2803,
+                    8 * GIB,
+                    32 * GIB,
+                    hardware_traits(false, Some(false)),
+                ),
+                raw_integrated(
+                    0x16010,
+                    "Intel(R) UHD Graphics 770",
+                    0x8086,
+                    0x4680,
+                    128 * 1024 * 1024,
+                    16 * GIB,
+                    Some(true),
+                ),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(
+            primary_name(&nvidia_then_intel),
+            "NVIDIA GeForce RTX 4060 Ti"
+        );
+
+        let amd_igpu_then_dgpu = build_discovery(
+            vec![
+                raw_integrated(
+                    0x1001,
+                    "AMD Radeon(TM) Graphics",
+                    0x1002,
+                    0x164E,
+                    512 * 1024 * 1024,
+                    16 * GIB,
+                    Some(true),
+                ),
+                raw(
+                    0x1002,
+                    "AMD Radeon RX 7700 XT",
+                    0x1002,
+                    0x7480,
+                    12 * GIB,
+                    32 * GIB,
                     false,
                 ),
             ],
             Vec::new(),
         );
-        assert_eq!(result.adapters[0].name, "Intel(R) UHD Graphics 770");
-        assert!(result.adapters[0].is_primary);
-        assert!(!result.adapters[1].is_primary);
+        assert_eq!(primary_name(&amd_igpu_then_dgpu), "AMD Radeon RX 7700 XT");
     }
 
     #[test]
-    fn discovery_tracks_duplicate_adapter_occurrences_and_fallback_names() {
+    fn discovery_multiple_discrete_adapters_are_deterministic_not_largest() {
+        // Prefer display-attached over headless even when the headless card is larger.
         let result = build_discovery(
             vec![
-                raw(1, "Same Name", 0x1002, 0x7480, 1024, 0, false),
-                raw(2, "Same Name", 0x1002, 0x7480, 1024, 0, false),
-                raw(3, "  ", 0x8086, 0x4680, 0, 4096, false),
+                raw_with_traits(
+                    1,
+                    "Large Headless Compute GPU",
+                    0x10DE,
+                    0x3000,
+                    24 * GIB,
+                    32 * GIB,
+                    hardware_traits(false, Some(false)),
+                ),
+                raw_with_traits(
+                    2,
+                    "Display Discrete GPU",
+                    0x1002,
+                    0x7480,
+                    8 * GIB,
+                    32 * GIB,
+                    hardware_traits(false, Some(true)),
+                ),
             ],
             Vec::new(),
         );
-        assert_eq!(result.adapters[0].stable_key.occurrence_index, 0);
-        assert_eq!(result.adapters[1].stable_key.occurrence_index, 1);
-        assert_ne!(result.adapters[0].stable_key, result.adapters[1].stable_key);
-        assert_eq!(result.adapters[2].name, "Display adapter 0x8086:0x4680");
+        assert_eq!(primary_name(&result), "Display Discrete GPU");
+        assert_eq!(result.adapters.len(), 2);
+
+        // With equal characteristics, selection is independent of enumeration
+        // order and does not use capacity: the smaller card sorts first by
+        // stable identity (vendor/device/subsystem/name/occurrence).
+        let first_order = build_discovery(
+            vec![
+                raw(1, "Zeta GPU", 0x10DE, 1, 4 * GIB, 16 * GIB, false),
+                raw(2, "Alpha GPU", 0x10DE, 2, 24 * GIB, 16 * GIB, false),
+            ],
+            Vec::new(),
+        );
+        let reversed_order = build_discovery(
+            vec![
+                raw(2, "Alpha GPU", 0x10DE, 2, 24 * GIB, 16 * GIB, false),
+                raw(1, "Zeta GPU", 0x10DE, 1, 4 * GIB, 16 * GIB, false),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(primary_name(&first_order), "Zeta GPU");
+        assert_eq!(primary_name(&first_order), primary_name(&reversed_order));
+        assert_eq!(first_order.adapters, reversed_order.adapters);
+    }
+
+    #[test]
+    fn discovery_keeps_paravirtualized_render_adapter_but_filters_excluded_adapters() {
+        let mut indirect = raw(11, "Indirect Display Adapter", 0x1414, 1, 0, 8 * GIB, false);
+        indirect.traits.is_indirect_display_device = Some(true);
+        let mut non_render = raw(12, "Display-Only Adapter", 0x1234, 3, 0, 8 * GIB, false);
+        non_render.traits.is_render_supported = Some(false);
+        let mut compute_only = raw(
+            13,
+            "Compute-Only Adapter",
+            0x1234,
+            4,
+            16 * GIB,
+            16 * GIB,
+            false,
+        );
+        compute_only.traits.is_render_supported = Some(true);
+        compute_only.traits.is_compute_only = Some(true);
+        let paravirtualized = raw_with_traits(
+            14,
+            "Virtual Render GPU",
+            0x10DE,
+            0x2803,
+            8 * GIB,
+            16 * GIB,
+            AdapterTraits {
+                is_hardware: Some(true),
+                is_integrated: Some(false),
+                is_paravirtualized: Some(true),
+                is_render_supported: Some(true),
+                has_display_output: Some(true),
+                ..Default::default()
+            },
+        );
+        let non_hardware = raw_with_traits(
+            15,
+            "Software Device",
+            0x1414,
+            2,
+            0,
+            8 * GIB,
+            AdapterTraits {
+                is_hardware: Some(false),
+                ..Default::default()
+            },
+        );
+        let real = raw(
+            1,
+            "NVIDIA GeForce RTX 4060 Ti",
+            0x10DE,
+            0x2803,
+            8 * GIB,
+            32 * GIB,
+            false,
+        );
+        let unknown_traits = raw_with_traits(
+            2,
+            "Unknown Hardware",
+            0x1234,
+            0x5678,
+            4 * GIB,
+            16 * GIB,
+            AdapterTraits::default(),
+        );
+
+        let result = build_discovery(
+            vec![
+                indirect,
+                non_render,
+                compute_only,
+                paravirtualized,
+                non_hardware,
+                real,
+                unknown_traits,
+            ],
+            Vec::new(),
+        );
+        assert_eq!(result.ignored_luids.len(), 4);
+        for luid in [11, 12, 13, 15] {
+            assert!(result.ignored_luids.contains(&AdapterLuid::new(0, luid)));
+        }
+        assert_eq!(result.adapters.len(), 3);
+        assert_eq!(primary_name(&result), "NVIDIA GeForce RTX 4060 Ti");
+        assert!(
+            result
+                .adapters
+                .iter()
+                .any(|adapter| adapter.name == "Unknown Hardware")
+        );
+        let virtual_render = result
+            .adapters
+            .iter()
+            .find(|adapter| adapter.name == "Virtual Render GPU")
+            .expect("paravirtualized render adapter must stay in inventory");
+        assert!(!virtual_render.is_primary);
+    }
+
+    #[test]
+    fn discovery_selects_paravirtualized_render_adapter_when_it_is_the_only_gpu() {
+        let gpu_p = raw_with_traits(
+            21,
+            "NVIDIA GPU-P Render Adapter",
+            0x10DE,
+            0x2803,
+            8 * GIB,
+            16 * GIB,
+            AdapterTraits {
+                is_hardware: Some(true),
+                is_integrated: Some(false),
+                is_paravirtualized: Some(true),
+                is_render_supported: Some(true),
+                has_display_output: Some(true),
+                ..Default::default()
+            },
+        );
+        let result = build_discovery(vec![gpu_p], Vec::new());
+        assert!(result.ignored_luids.is_empty());
+        assert_eq!(result.adapters.len(), 1);
+        assert_eq!(primary_name(&result), "NVIDIA GPU-P Render Adapter");
+    }
+
+    #[test]
+    fn discovery_deprioritizes_paravirtualized_render_adapter_behind_physical_hardware() {
+        let physical = raw_with_traits(
+            30,
+            "Physical Integrated GPU",
+            0x8086,
+            0x4680,
+            0,
+            16 * GIB,
+            AdapterTraits {
+                is_hardware: Some(true),
+                is_integrated: Some(true),
+                is_paravirtualized: Some(false),
+                is_render_supported: Some(true),
+                has_display_output: Some(false),
+                ..Default::default()
+            },
+        );
+        let virtualized = raw_with_traits(
+            31,
+            "Paravirtualized Discrete GPU",
+            0x10DE,
+            0x2803,
+            8 * GIB,
+            32 * GIB,
+            AdapterTraits {
+                is_hardware: Some(true),
+                is_integrated: Some(false),
+                is_paravirtualized: Some(true),
+                is_render_supported: Some(true),
+                has_display_output: Some(true),
+                ..Default::default()
+            },
+        );
+        let both = build_discovery(vec![virtualized.clone(), physical], Vec::new());
+        assert_eq!(both.adapters.len(), 2);
+        assert_eq!(primary_name(&both), "Physical Integrated GPU");
+
+        let only_virtualized = build_discovery(vec![virtualized], Vec::new());
+        assert_eq!(only_virtualized.adapters.len(), 1);
+        assert_eq!(
+            primary_name(&only_virtualized),
+            "Paravirtualized Discrete GPU"
+        );
+    }
+
+    #[test]
+    fn discovery_is_stable_across_rediscovery_and_duplicate_occurrences() {
+        let adapters = vec![
+            raw(2, "Same GPU", 0x1002, 0x7480, 12 * GIB, 16 * GIB, false),
+            raw(1, "Same GPU", 0x1002, 0x7480, 12 * GIB, 16 * GIB, false),
+            raw_integrated(
+                3,
+                "Intel(R) UHD Graphics 770",
+                0x8086,
+                0x4680,
+                128 * 1024 * 1024,
+                32 * GIB,
+                Some(true),
+            ),
+        ];
+        let first = build_discovery(adapters.clone(), Vec::new());
+        let mut reversed = adapters;
+        reversed.reverse();
+        let second = build_discovery(reversed, Vec::new());
+
+        assert_eq!(primary_name(&first), "Same GPU");
+        assert_eq!(primary_name(&first), primary_name(&second));
+        assert_eq!(first.adapters, second.adapters);
+        let primary = first
+            .adapters
+            .iter()
+            .find(|adapter| adapter.is_primary)
+            .unwrap();
+        assert_eq!(primary.luid, AdapterLuid::new(0, 1));
+        assert_eq!(primary.stable_key.occurrence_index, 0);
+        let other = first
+            .adapters
+            .iter()
+            .find(|adapter| adapter.luid == AdapterLuid::new(0, 2))
+            .unwrap();
+        assert_eq!(other.stable_key.occurrence_index, 1);
+        assert_ne!(primary.stable_key, other.stable_key);
+    }
+
+    #[test]
+    fn discovery_tracks_fallback_names_and_preserves_unknown_models() {
+        let result = build_discovery(
+            vec![
+                raw(3, "  ", 0x8086, 0x4680, 0, 4096, false),
+                raw_with_traits(
+                    4,
+                    "Unknown Adapter",
+                    0x1234,
+                    0x5678,
+                    8 * GIB,
+                    32 * GIB,
+                    AdapterTraits::default(),
+                ),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(result.adapters.len(), 2);
+        assert!(
+            result
+                .adapters
+                .iter()
+                .any(|adapter| adapter.name == "Display adapter 0x8086:0x4680")
+        );
+        let unknown = result
+            .adapters
+            .iter()
+            .find(|adapter| adapter.name == "Unknown Adapter")
+            .unwrap();
+        assert_eq!(unknown.memory_model, MemoryModel::Unknown);
     }
 
     #[test]
@@ -859,6 +1540,131 @@ mod tests {
             result.diagnostics[0].category,
             DiagnosticCategory::Discovery
         );
+    }
+
+    #[test]
+    fn kmt_adapter_type_bits_distinguish_excluded_and_paravirtualized_render_adapters() {
+        let mut traits = AdapterTraits::default();
+        merge_kmt_traits(
+            &mut traits,
+            ADAPTERTYPE_RENDER_SUPPORTED | ADAPTERTYPE_DISPLAY_SUPPORTED,
+        );
+        assert_eq!(traits.is_render_supported, Some(true));
+        assert_eq!(traits.is_display_supported, Some(true));
+        assert_eq!(traits.is_software_device, Some(false));
+        assert_eq!(traits.is_indirect_display_device, Some(false));
+        assert_eq!(traits.is_paravirtualized, Some(false));
+        assert!(!traits.is_excluded_from_discovery());
+
+        for mask in [
+            ADAPTERTYPE_SOFTWARE_DEVICE,
+            ADAPTERTYPE_INDIRECT_DISPLAY_DEVICE,
+            ADAPTERTYPE_DISPLAY_SUPPORTED,
+            ADAPTERTYPE_COMPUTE_ONLY | ADAPTERTYPE_RENDER_SUPPORTED,
+        ] {
+            let mut traits = AdapterTraits::default();
+            merge_kmt_traits(&mut traits, mask);
+            assert!(traits.is_excluded_from_discovery());
+        }
+
+        let mut paravirtualized = AdapterTraits::default();
+        merge_kmt_traits(
+            &mut paravirtualized,
+            ADAPTERTYPE_PARAVIRTUALIZED | ADAPTERTYPE_RENDER_SUPPORTED,
+        );
+        assert_eq!(paravirtualized.is_paravirtualized, Some(true));
+        assert_eq!(paravirtualized.is_render_supported, Some(true));
+        assert!(!paravirtualized.is_excluded_from_discovery());
+
+        let mut hybrid = AdapterTraits::default();
+        merge_kmt_traits(&mut hybrid, ADAPTERTYPE_HYBRID_INTEGRATED);
+        assert_eq!(hybrid.is_hybrid_integrated, Some(true));
+        assert_eq!(
+            MemoryModel::classify(&hybrid, Reading::Value(128 * 1024 * 1024)),
+            MemoryModel::Unified
+        );
+    }
+
+    #[test]
+    fn dxcore_loader_handles_missing_library() {
+        let looked_up = Cell::new(false);
+        let resolved = resolve_dxcore_api_with(
+            || None,
+            |_| {
+                looked_up.set(true);
+                Some(fake_dxcore_create_factory)
+            },
+            |_| panic!("module must not be unloaded when it never loaded"),
+        );
+        assert!(resolved.is_none());
+        assert!(!looked_up.get());
+    }
+
+    #[test]
+    fn dxcore_loader_unloads_library_when_symbol_is_missing() {
+        let module = fake_module_handle();
+        let unloaded = Cell::new(false);
+        let resolved = resolve_dxcore_api_with(
+            || Some(module),
+            |_| None,
+            |unloaded_module| {
+                assert!(std::ptr::eq(unloaded_module.0, module.0));
+                unloaded.set(true);
+            },
+        );
+        assert!(resolved.is_none());
+        assert!(unloaded.get());
+    }
+
+    #[test]
+    fn dxcore_loader_resolves_symbol_and_keeps_library_loaded() {
+        let module = fake_module_handle();
+        let unloaded = Cell::new(false);
+        let resolved = resolve_dxcore_api_with(
+            || Some(module),
+            |_| Some(fake_dxcore_create_factory),
+            |_| unloaded.set(true),
+        )
+        .expect("symbol should resolve");
+        assert!(!unloaded.get());
+        assert!(std::ptr::eq(resolved._module.0, module.0));
+        assert!(std::ptr::fn_addr_eq(
+            resolved.create_factory,
+            fake_dxcore_create_factory as DxCoreCreateAdapterFactoryFn
+        ));
+        // S_OK with a null interface pointer still fails closed instead of
+        // fabricating DXCore traits.
+        assert!(resolved.create_factory().is_none());
+    }
+
+    #[test]
+    fn dxcore_loader_caches_resolution_across_polls() {
+        let slot = OnceLock::new();
+        let loads = Cell::new(0u32);
+        let first = cached_dxcore_api(&slot, || {
+            loads.set(loads.get() + 1);
+            Some(DxCoreApi {
+                _module: fake_module_handle(),
+                create_factory: fake_dxcore_create_factory,
+            })
+        });
+        let second = cached_dxcore_api(&slot, || {
+            loads.set(loads.get() + 1);
+            Some(DxCoreApi {
+                _module: fake_module_handle(),
+                create_factory: fake_dxcore_create_factory,
+            })
+        });
+        assert_eq!(loads.get(), 1);
+        let first = first.expect("cached API");
+        let second = second.expect("cached API");
+        assert!(std::ptr::eq(first, second));
+    }
+
+    #[test]
+    fn missing_dxcore_factory_yields_default_traits_without_fabrication() {
+        let traits = query_dxcore_traits(None, AdapterLuid::new(0, 1));
+        assert_eq!(traits, AdapterTraits::default());
     }
 
     #[test]
@@ -904,7 +1710,7 @@ mod tests {
                 Ok(counter) => match counter.read() {
                     Ok(mut entries) => {
                         let mut values: Vec<_> = entries.drain().collect();
-                        values.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+                        values.sort_unstable_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
                         println!(
                             "process counters for primary {} ({:?}): {} rows",
                             primary.name,

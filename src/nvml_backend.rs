@@ -191,6 +191,50 @@ pub fn find_nvml_device_index(nvml: &Nvml, adapter: &AdapterDescriptor) -> Resul
     }
 }
 
+/// Re-validates a cached NVML device index against the current adapter's PCI IDs.
+/// A mismatch or unavailable device must invalidate cached metadata instead of
+/// attributing another GPU's readings to the old adapter identity.
+pub fn validate_nvml_device_index(
+    nvml: &Nvml,
+    adapter: &AdapterDescriptor,
+    device_index: u32,
+) -> Result<(), Diagnostic> {
+    let device = nvml.device_by_index(device_index).map_err(|error| {
+        Diagnostic::new(
+            DiagnosticCategory::Driver,
+            "nvmlDeviceGetHandleByIndex",
+            Backend::Nvml,
+            format!("Cached NVML device index {device_index} is no longer available"),
+        )
+        .with_code(ErrorCode::nvml(error.to_string()))
+        .with_retryable(true)
+    })?;
+    let pci = device.pci_info().map_err(|error| {
+        Diagnostic::new(
+            DiagnosticCategory::Driver,
+            "nvmlDeviceGetPciInfo",
+            Backend::Nvml,
+            format!("NVML PCI information unavailable for cached device index {device_index}"),
+        )
+        .with_code(ErrorCode::nvml(error.to_string()))
+        .with_retryable(true)
+    })?;
+    if pci_ids_match(pci.pci_device_id, pci.pci_sub_system_id, adapter) {
+        Ok(())
+    } else {
+        Err(Diagnostic::new(
+            DiagnosticCategory::Driver,
+            "nvmlDeviceGetPciInfo",
+            Backend::Nvml,
+            format!(
+                "Cached NVML device index {device_index} no longer matches {} by PCI IDs",
+                adapter.name
+            ),
+        )
+        .with_retryable(true))
+    }
+}
+
 pub fn init_nvml_for_adapter(adapter: &AdapterDescriptor) -> Result<NvmlState, Diagnostic> {
     let (nvml, _path) = load_nvml()?;
     let device_index = find_nvml_device_index(&nvml, adapter)?;
@@ -233,9 +277,14 @@ mod tests {
                 subsys_id: 0x40FA_1458,
                 revision: 0xA1,
             },
+            crate::model::AdapterTraits {
+                is_hardware: Some(true),
+                is_integrated: Some(false),
+                has_display_output: Some(true),
+                ..Default::default()
+            },
             true,
-            8 * 1024 * 1024 * 1024,
-            16 * 1024 * 1024 * 1024,
+            crate::model::AdapterTotals::known(8 * 1024 * 1024 * 1024, 16 * 1024 * 1024 * 1024),
         );
         assert!(pci_ids_match(0x2803_10DE, Some(0x40FA_1458), &adapter));
         assert!(!pci_ids_match(0x22BD_10DE, Some(0x40FA_1458), &adapter));
