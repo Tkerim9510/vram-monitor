@@ -48,9 +48,10 @@ The older `v0.1.0` release predates the checksum, license assets, and release-wo
 - Header showing GPU name, memory model badge, `used / total GiB`, percentage, and a color-coded usage bar (green `< 60%`, amber `60–85%`, red `> 85%`).
 - Clear over-capacity formatting (e.g., `125% (+25% over)`, or `100% of cap (over)` for tiny overages that round to 100%).
 - Per-process GPU memory list for the primary adapter (NVIDIA via NVML + PDH fallback; AMD/Intel via PDH `GPU Process Memory`), sorted descending, with `N/A` entries placed last.
-- Hover a truncated row for the full executable name and PID; hover the footer for backend source, warnings, or error details (active status messages never hide M4 diagnostics).
-- **Kill** button per row with a confirmation dialog (`Shift+Click` skips confirmation for ordinary processes only).
-- **Hogs only** filter and **Kill Background Hogs (N)** batch action targeting `chrome.exe`, `msedge.exe`, `discord.exe`, `steamwebhelper.exe`, and `spotify.exe`.
+- Hover a truncated row for the full executable name, PID, and path; hover the footer for backend source, warnings, or error details (active status messages never hide M4 diagnostics).
+- **Kill** button per row with a confirmation dialog (`Shift+Click` skips confirmation for ordinary processes only; Windows system processes always ask, and the seven protected Windows executables have no Kill button).
+- **Hogs only** filter and **Kill Background Hogs (N)** batch action targeting `chrome.exe`, `msedge.exe`, `discord.exe`, `steamwebhelper.exe`, and `spotify.exe`, excluding all Windows system and protected processes.
+- Collapsible **Windows (N)** process group (collapsed by default) with no group Kill action; its VRAM total marks incomplete sums when any member reports `N/A` and never counts `N/A` as zero.
 - **Always on top** session toggle (not persisted).
 - **Start with Windows** toggle backed by `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (value `VramMonitor`, quoted executable path).
 
@@ -66,14 +67,15 @@ The older `v0.1.0` release predates the checksum, license assets, and release-wo
 1. Download `vram-monitor.exe` (or build it from source) and place it anywhere you like.
 2. Double-click to run—no installer or console window is opened.
 3. Review total GPU memory at the top and per-process VRAM below for the primary adapter (updates every second).
-4. Click **Kill** on a row and confirm. Hold **Shift** while clicking to skip confirmation for ordinary processes.
-5. Toggle **Hogs only** to show only the five tracked background-hog executables, or click **Kill Background Hogs (N)** to review and terminate them together.
-6. Toggle **Always on top** (current session only) or **Start with Windows** (persisted in your per-user `Run` key).
-7. Close the window to exit cleanly and stop the polling thread.
+4. Click **Kill** on a row and confirm. Hold **Shift** while clicking to skip confirmation for ordinary processes; Windows system processes always require confirmation, and protected Windows executables cannot be killed from the UI.
+5. Toggle **Hogs only** to show only the five tracked background-hog executables, or click **Kill Background Hogs (N)** to review and terminate them together. System and protected processes are excluded from this batch action.
+6. Expand **Windows (N)** to inspect system processes whose executable path is inside the Windows directory (plus protected names whose path is unavailable). The group has no group Kill action, and its total is marked incomplete when some rows report `N/A`.
+7. Toggle **Always on top** (current session only) or **Start with Windows** (persisted in your per-user `Run` key).
+8. Close the window to exit cleanly and stop the polling thread.
 
 ## Privacy and transparency
 
-- **What it reads:** GPU name, adapter identity/LUID, total/used GPU memory, running GPU process PIDs and memory usage, process executable names and start times (only for PIDs returned by GPU queries), and its own `HKCU\...\Run\VramMonitor` value.
+- **What it reads:** GPU name, adapter identity/LUID, total/used GPU memory, running GPU process PIDs, memory usage, executable names and full executable paths, process start times (only for PIDs returned by GPU queries), the Windows directory path (`GetWindowsDirectoryW`), and its own `HKCU\...\Run\VramMonitor` value.
 - **What it does not collect:** No telemetry, no analytics, no crash reports, no logging to disk, and no configuration files.
 - **Network connections:** None. The application does not make any network requests or check for updates automatically.
 - **Privileges:** Runs as the current user with no elevation prompt and no background service.
@@ -91,8 +93,14 @@ Before terminating, `terminate_verified` checks that the PID still refers to the
 
 Failures distinguish already-exited processes, PID reuse / start-time mismatch, access denied, and wait timeout. A failed row kill leaves the process untouched; a batch kill continues through the remaining targets and reports partial results.
 
-**Critical Windows processes** (always require confirmation, even with `Shift+Click`, and show a red warning):
-`dwm.exe`, `csrss.exe`, `wininit.exe`, `services.exe`, `lsass.exe`, `winlogon.exe`, `smss.exe`. Terminating critical system processes can freeze or destabilize Windows.
+**Process classification:** each process's full executable path is normalized lexically (case-insensitive, `/` and `\` treated alike, `.`/`..` collapsed, `\\?\` and `\??\` prefixes handled, component boundaries checked against the Windows directory from `GetWindowsDirectoryW`). A known normalized path inside the Windows directory is a **Windows system process** and belongs to the **Windows** group. A known path outside it is non-system regardless of the executable name. If the path is unavailable or cannot be normalized, only the protected names below are recognized (and join the **Windows** group); other rows remain unclassified/unknown.
+
+**Protected Windows processes** (no Kill button, rejected by termination logic, excluded from all batch actions, and always require confirmation if a kill path is reached):
+`dwm.exe`, `csrss.exe`, `wininit.exe`, `services.exe`, `lsass.exe`, `winlogon.exe`, `smss.exe`. Protection applies even if the path is known and lies outside the Windows directory. The **Windows** group has no group Kill action.
+
+Other Windows system processes (for example `explorer.exe` inside the Windows directory) keep an individual Kill button, but always show the confirmation dialog with a warning—even with `Shift+Click`. They are excluded from **Kill Background Hogs**.
+
+The **Windows** group total sums known member readings. If some members report `N/A`, the total is marked incomplete (for example `1.50 GiB+ (2 N/A)`); if all members report `N/A`, it shows `N/A`. Unavailable readings are never counted as zero.
 
 Some processes (elevated services, protected system processes, or games with anti-cheat) cannot be terminated from a non-elevated instance. The footer reports Windows error `5` (access denied) and suggests running VRAM Monitor as administrator.
 
@@ -110,7 +118,8 @@ A single background worker thread polls once per second, publishes the newest sn
 | Secondary NVIDIA device metadata | NVML `memory_info().total`, refreshed only at rediscovery boundaries and labeled `current`, `stale`, or `unavailable`; shown separately and never used as gauge capacity |
 | Per-process VRAM (primary NVIDIA adapter) | NVML `usedGpuMemory` when available; otherwise Windows PDH `\GPU Process Memory(*)\Dedicated Usage` |
 | Per-process VRAM (primary AMD/Intel adapter) | Windows PDH `\GPU Process Memory(*)` filtered by primary-adapter LUID: `Dedicated Usage` for `Discrete`, `Shared Usage` for `Unified`, and `Dedicated Usage` with an explicit Unknown-model label for `Unknown` |
-| Executable names & start times | `sysinfo`, refreshing only the PIDs returned by GPU queries (only on the primary adapter's process path) |
+| Executable names, full executable paths & start times | `sysinfo`, refreshing only the PIDs returned by GPU queries (only on the primary adapter's process path) |
+| Windows directory | `GetWindowsDirectoryW`, queried once per process lifetime |
 | Per-user autostart setting | Windows Registry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`) |
 | Verified termination | Win32 `OpenProcess`, `GetProcessTimes`, `TerminateProcess` |
 

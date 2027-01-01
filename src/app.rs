@@ -8,9 +8,10 @@ use eframe::egui::{
 
 use crate::model::{
     AdapterSnapshot, AppSnapshot, AppState, MemoryModel, MetadataFreshness, PerProcessSource,
-    ProcessData, ProcessRow, Reading, Vendor, per_process_source,
+    ProcessData, ProcessMemoryAggregate, ProcessRow, Reading, Vendor, per_process_source,
+    sum_process_memory,
 };
-use crate::monitor::{self, Monitor, UsageBar, is_critical_process, is_hog};
+use crate::monitor::{self, Monitor, UsageBar, is_hog};
 use crate::platform::{self, KillError};
 
 const BG: Color32 = Color32::from_rgb(15, 18, 24);
@@ -42,6 +43,7 @@ pub struct VramApp {
     always_on_top: bool,
     start_with_windows: bool,
     hogs_only: bool,
+    windows_group_expanded: bool,
     pending_kill: Option<KillRequest>,
     status: Option<StatusMessage>,
 }
@@ -88,6 +90,7 @@ struct UiActions {
     hogs_only: Option<bool>,
     kill_row: Option<(ProcessRow, bool)>,
     kill_hogs: Option<Vec<ProcessRow>>,
+    toggle_windows_group: bool,
 }
 
 struct FooterLine {
@@ -118,12 +121,13 @@ impl VramApp {
             always_on_top: false,
             start_with_windows,
             hogs_only: false,
+            windows_group_expanded: false,
             pending_kill: None,
             status,
         }
     }
 
-    fn execute_kill(&mut self, targets: Vec<ProcessRow>, batch: bool) {
+    fn execute_kill(&mut self, targets: Vec<ProcessRow>, batch: bool, windows_directory: &str) {
         if targets.is_empty() {
             return;
         }
@@ -131,6 +135,16 @@ impl VramApp {
         if !batch {
             let row = &targets[0];
             let name = row.display_name();
+            if row.is_protected() {
+                self.status = Some(StatusMessage::error(
+                    format!("Could not kill {name}: protected process"),
+                    format!(
+                        "Refused to terminate {name} (PID {}): protected Windows process.",
+                        row.pid
+                    ),
+                ));
+                return;
+            }
             let Some(start_time) = row.start_time else {
                 self.status = Some(StatusMessage::error(
                     format!("Could not kill {name}: process identity unavailable"),
@@ -166,6 +180,23 @@ impl VramApp {
 
         for row in &targets {
             let name = row.display_name().to_string();
+            let refusal = if row.is_protected() {
+                Some("protected Windows process")
+            } else if row.in_windows_group(windows_directory) {
+                Some("Windows system process")
+            } else {
+                None
+            };
+            if let Some(reason) = refusal {
+                failures.push(format!(
+                    "Refused to terminate {name} (PID {}): {reason} excluded from batch actions.",
+                    row.pid
+                ));
+                if first_failure.is_none() {
+                    first_failure = Some((name, format!("{reason} excluded from batch actions")));
+                }
+                continue;
+            }
             let Some(start_time) = row.start_time else {
                 failures.push(format!(
                     "Failed to terminate {name} (PID {}): process identity unavailable.",
@@ -217,7 +248,7 @@ impl VramApp {
         }
     }
 
-    fn show_confirm_modal(&mut self, ctx: &egui::Context) {
+    fn show_confirm_modal(&mut self, ctx: &egui::Context, windows_directory: &str) {
         let Some(request) = self.pending_kill.take() else {
             return;
         };
@@ -338,10 +369,18 @@ impl VramApp {
                         .size(12.0)
                         .color(MUTED),
                     );
-                    if is_critical_process(row.display_name()) {
+                    if row.is_protected() {
                         ui.label(
                             RichText::new(
-                                "Critical Windows process. Terminating it can freeze or destabilize Windows.",
+                                "Protected Windows process. Termination is disabled.",
+                            )
+                            .size(11.5)
+                            .color(RED),
+                        );
+                    } else if row.in_windows_group(windows_directory) {
+                        ui.label(
+                            RichText::new(
+                                "Windows system process. Terminating it can disrupt Windows.",
                             )
                             .size(11.5)
                             .color(RED),
@@ -384,7 +423,7 @@ impl VramApp {
 
         let dismissed = modal.should_close();
         if confirmed && !cancelled {
-            self.execute_kill(request.targets, request.batch);
+            self.execute_kill(request.targets, request.batch, windows_directory);
         } else if !cancelled && !dismissed {
             self.pending_kill = Some(request);
         }
@@ -392,9 +431,48 @@ impl VramApp {
 }
 
 /// Shift+click skips the confirmation dialog for ordinary processes only;
-/// critical Windows processes always require confirmation.
-fn confirmation_required(name: &str, shift_clicked: bool) -> bool {
-    !shift_clicked || is_critical_process(name)
+/// Windows system processes and protected names always require confirmation.
+fn confirmation_required(row: &ProcessRow, shift_clicked: bool, windows_directory: &str) -> bool {
+    !shift_clicked || row.requires_kill_confirmation(windows_directory)
+}
+
+/// Batch targets for Kill Background Hogs: only non-system, non-protected
+/// processes whose executable name is one of the tracked hog names.
+fn batch_hog_targets(rows: &[ProcessRow], windows_directory: &str) -> Vec<ProcessRow> {
+    rows.iter()
+        .filter(|row| row.can_mass_terminate(windows_directory) && is_hog(row.display_name()))
+        .cloned()
+        .collect()
+}
+
+fn format_process_group_sum(total: ProcessMemoryAggregate) -> String {
+    match total {
+        ProcessMemoryAggregate::Complete(bytes) => monitor::format_vram_short(Some(bytes)),
+        ProcessMemoryAggregate::Partial { known, missing } => format!(
+            "{}+ ({} N/A)",
+            monitor::format_vram_short(Some(known)),
+            missing
+        ),
+        ProcessMemoryAggregate::Unavailable { .. } => "N/A".to_string(),
+    }
+}
+
+fn process_group_sum_detail(total: ProcessMemoryAggregate) -> String {
+    match total {
+        ProcessMemoryAggregate::Complete(bytes) => format!(
+            "Windows processes total: {}",
+            monitor::format_vram_short(Some(bytes))
+        ),
+        ProcessMemoryAggregate::Partial { known, missing } => format!(
+            "Windows processes total: at least {} ({} N/A readings are not counted as zero)",
+            monitor::format_vram_short(Some(known)),
+            missing
+        ),
+        ProcessMemoryAggregate::Unavailable { missing } => format!(
+            "Windows processes total: N/A ({} N/A readings are not counted as zero)",
+            missing
+        ),
+    }
 }
 
 fn failure_detail(row: &ProcessRow, error: &KillError) -> String {
@@ -427,6 +505,7 @@ impl eframe::App for VramApp {
         let shift = ui.input(|input| input.modifiers.shift);
 
         let mut actions = UiActions::default();
+        let windows_directory = platform::windows_directory();
         let mut always_on_top = self.always_on_top;
         let mut start_with_windows = self.start_with_windows;
         let mut hogs_only = self.hogs_only;
@@ -483,7 +562,7 @@ impl eframe::App for VramApp {
                 0.0
             } else {
                 draw_process_header(ui, snapshot.as_ref(), &mut hogs_only, &mut actions);
-                draw_hogs_button(ui, snapshot.as_ref(), &mut actions)
+                draw_hogs_button(ui, snapshot.as_ref(), windows_directory, &mut actions)
             };
 
             let footer_height = 24.0;
@@ -503,7 +582,15 @@ impl eframe::App for VramApp {
                 .id_salt("process_scroll")
                 .auto_shrink([false, false])
                 .show(&mut scroll_ui, |ui| {
-                    draw_process_list(ui, snapshot.as_ref(), hogs_only, shift, &mut actions);
+                    draw_process_list(
+                        ui,
+                        snapshot.as_ref(),
+                        hogs_only,
+                        self.windows_group_expanded,
+                        windows_directory,
+                        shift,
+                        &mut actions,
+                    );
                 });
 
             let footer_response = labeled_cell(
@@ -557,9 +644,13 @@ impl eframe::App for VramApp {
             self.hogs_only = enabled;
         }
 
+        if actions.toggle_windows_group {
+            self.windows_group_expanded = !self.windows_group_expanded;
+        }
+
         if let Some((row, shift_clicked)) = actions.kill_row {
-            if !confirmation_required(row.display_name(), shift_clicked) {
-                self.execute_kill(vec![row], false);
+            if !confirmation_required(&row, shift_clicked, windows_directory) {
+                self.execute_kill(vec![row], false, windows_directory);
             } else {
                 self.pending_kill = Some(KillRequest {
                     targets: vec![row],
@@ -577,7 +668,7 @@ impl eframe::App for VramApp {
             });
         }
 
-        self.show_confirm_modal(&ctx);
+        self.show_confirm_modal(&ctx, windows_directory);
     }
 }
 
@@ -960,16 +1051,16 @@ fn draw_process_header(
 }
 
 /// Draws the batch button and returns its normal height for layout fallback.
-fn draw_hogs_button(ui: &mut Ui, snapshot: Option<&AppSnapshot>, actions: &mut UiActions) -> f32 {
+fn draw_hogs_button(
+    ui: &mut Ui,
+    snapshot: Option<&AppSnapshot>,
+    windows_directory: &str,
+    actions: &mut UiActions,
+) -> f32 {
     let rows = ready_adapter(snapshot).and_then(|adapter| adapter.processes.rows());
     let available = rows.is_some();
-    let hogs: Vec<ProcessRow> = rows
-        .map(|rows| {
-            rows.iter()
-                .filter(|row| is_hog(row.display_name()))
-                .cloned()
-                .collect()
-        })
+    let hogs = rows
+        .map(|rows| batch_hog_targets(rows, windows_directory))
         .unwrap_or_default();
     let count = hogs.len();
     let enabled = available && count > 0;
@@ -1057,6 +1148,8 @@ fn draw_process_list(
     ui: &mut Ui,
     snapshot: Option<&AppSnapshot>,
     hogs_only: bool,
+    windows_group_expanded: bool,
+    windows_directory: &str,
     shift: bool,
     actions: &mut UiActions,
 ) {
@@ -1125,11 +1218,96 @@ fn draw_process_list(
 
     ui.spacing_mut().item_spacing.y = 2.0;
     let memory_hover = process_memory_hover_text(adapter);
-    for row in visible {
-        if draw_process_row(ui, row, memory_hover) {
+    // Filtering happens before grouping so the Windows aggregate hides when
+    // no member row remains visible under "Hogs only".
+    let windows_rows: Vec<&ProcessRow> = visible
+        .iter()
+        .copied()
+        .filter(|row| row.in_windows_group(windows_directory))
+        .collect();
+    let other_rows: Vec<&ProcessRow> = visible
+        .iter()
+        .copied()
+        .filter(|row| !row.in_windows_group(windows_directory))
+        .collect();
+
+    if !windows_rows.is_empty() {
+        if draw_windows_group_row(ui, &windows_rows, windows_group_expanded) {
+            actions.toggle_windows_group = true;
+        }
+        if windows_group_expanded {
+            for row in &windows_rows {
+                if draw_process_row(ui, row, memory_hover, windows_directory, true) {
+                    actions.kill_row = Some(((*row).clone(), shift));
+                }
+            }
+        }
+    }
+
+    for row in other_rows {
+        if draw_process_row(ui, row, memory_hover, windows_directory, false) {
             actions.kill_row = Some((row.clone(), shift));
         }
     }
+}
+
+fn draw_windows_group_row(ui: &mut Ui, rows: &[&ProcessRow], expanded: bool) -> bool {
+    let total = sum_process_memory(rows.iter().copied());
+    let sum_text = format_process_group_sum(total);
+    let sum_color = match total {
+        ProcessMemoryAggregate::Complete(_) => TEXT,
+        ProcessMemoryAggregate::Partial { .. } => AMBER,
+        ProcessMemoryAggregate::Unavailable { .. } => MUTED,
+    };
+    let sum_width = ROW_VRAM_W + ROW_KILL_W + 6.0;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        // The triangle glyphs are only present in the monospace fallback font,
+        // not in Ubuntu-Light used for the proportional label.
+        let mut job = LayoutJob::default();
+        job.append(
+            if expanded { "▾ " } else { "▸ " },
+            0.0,
+            TextFormat {
+                font_id: FontId::monospace(11.0),
+                color: TEXT,
+                ..Default::default()
+            },
+        );
+        job.append(
+            &format!("Windows ({})", rows.len()),
+            0.0,
+            TextFormat {
+                font_id: FontId::proportional(13.0),
+                color: TEXT,
+                ..Default::default()
+            },
+        );
+        let label = Label::new(job).sense(Sense::click()).truncate();
+        let label_response = labeled_cell(ui, Vec2::new(ROW_NAME_W, 22.0), label, Align::LEFT)
+            .on_hover_text(
+                "Processes whose executable path is inside the Windows directory, \
+             plus protected Windows processes whose path is unavailable. \
+             Click to expand or collapse; no group kill action is available.",
+            );
+        let toggled = label_response.clicked();
+
+        labeled_cell(
+            ui,
+            Vec2::new(sum_width, 22.0),
+            Label::new(
+                RichText::new(sum_text)
+                    .font(FontId::monospace(11.5))
+                    .color(sum_color),
+            )
+            .truncate(),
+            Align::RIGHT,
+        )
+        .on_hover_text(process_group_sum_detail(total));
+        toggled
+    })
+    .inner
 }
 
 fn empty_state(ui: &mut Ui, message: &str) {
@@ -1139,11 +1317,24 @@ fn empty_state(ui: &mut Ui, message: &str) {
     });
 }
 
-fn draw_process_row(ui: &mut Ui, row: &ProcessRow, memory_hover: &str) -> bool {
+fn draw_process_row(
+    ui: &mut Ui,
+    row: &ProcessRow,
+    memory_hover: &str,
+    windows_directory: &str,
+    indent: bool,
+) -> bool {
     let name = row.display_name();
     let hog = is_hog(name);
+    let protected = row.is_protected();
+    let indent_width = if indent { 14.0 } else { 0.0 };
+    let name_width = ROW_NAME_W - indent_width;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
+        if indent_width > 0.0 {
+            // Account for the horizontal item spacing that follows the spacer.
+            ui.add_space((indent_width - 6.0).max(0.0));
+        }
 
         let mut job = LayoutJob::default();
         if hog {
@@ -1176,19 +1367,23 @@ fn draw_process_row(ui: &mut Ui, row: &ProcessRow, memory_hover: &str) -> bool {
             },
         );
         job.wrap = TextWrapping {
-            max_width: ROW_NAME_W,
+            max_width: name_width,
             max_rows: 1,
             break_anywhere: true,
             overflow_character: Some('…'),
         };
 
+        let hover_text = match row.path.as_deref() {
+            Some(path) => format!("{name} (PID {})\n{path}", row.pid),
+            None => format!("{name} (PID {})", row.pid),
+        };
         labeled_cell(
             ui,
-            Vec2::new(ROW_NAME_W, 22.0),
+            Vec2::new(name_width, 22.0),
             Label::new(job),
             Align::LEFT,
         )
-        .on_hover_text(format!("{name} (PID {})", row.pid));
+        .on_hover_text(hover_text);
 
         let vram_text = monitor::format_reading_short(row.memory);
         let vram_color = if row.memory.is_available() {
@@ -1208,17 +1403,28 @@ fn draw_process_row(ui: &mut Ui, row: &ProcessRow, memory_hover: &str) -> bool {
         )
         .on_hover_text(memory_hover);
 
-        let enabled = row.can_terminate();
-        let response =
-            danger_button_enabled(ui, "Kill", Vec2::new(ROW_KILL_W, 22.0), 12.0, enabled);
-        let response = if !enabled {
-            response.on_hover_text("Process identity unavailable — termination disabled")
-        } else if is_critical_process(name) {
-            response.on_hover_text("Critical Windows process — always asks for confirmation")
+        if protected {
+            labeled_cell(
+                ui,
+                Vec2::new(ROW_KILL_W, 22.0),
+                Label::new(RichText::new("Protected").size(9.0).color(MUTED)).truncate(),
+                Align::Center,
+            )
+            .on_hover_text("Protected Windows process — termination disabled");
+            false
         } else {
-            response.on_hover_text("Shift+click to skip confirmation")
-        };
-        response.clicked() && enabled
+            let enabled = row.can_terminate();
+            let response =
+                danger_button_enabled(ui, "Kill", Vec2::new(ROW_KILL_W, 22.0), 12.0, enabled);
+            let response = if !enabled {
+                response.on_hover_text("Process identity unavailable — termination disabled")
+            } else if row.requires_kill_confirmation(windows_directory) {
+                response.on_hover_text("Windows system process — always asks for confirmation")
+            } else {
+                response.on_hover_text("Shift+click to skip confirmation")
+            };
+            response.clicked() && enabled
+        }
     })
     .inner
 }
@@ -1959,20 +2165,146 @@ mod tests {
     }
 
     #[test]
-    fn confirmation_policy_protects_critical_processes() {
-        // Ordinary processes: Shift+click bypasses the dialog.
-        assert!(!confirmation_required("chrome.exe", true));
-        assert!(confirmation_required("chrome.exe", false));
+    fn confirmation_policy_requires_confirmation_for_system_and_protected_processes() {
+        const WINDOWS: &str = r"C:\Windows";
+        let memory = Reading::Value(0);
 
-        // Critical Windows processes always require confirmation.
-        assert!(confirmation_required("dwm.exe", true));
-        assert!(confirmation_required("dwm.exe", false));
-        assert!(confirmation_required(
-            r"C:\Windows\System32\csrss.exe",
-            true
-        ));
+        // Ordinary processes outside Windows: Shift+click bypasses the dialog.
+        let ordinary = process_row(
+            1,
+            "chrome.exe",
+            Some(r"C:\Apps\chrome.exe"),
+            Some(10),
+            memory,
+        );
+        assert!(!confirmation_required(&ordinary, true, WINDOWS));
+        assert!(confirmation_required(&ordinary, false, WINDOWS));
 
-        // Names that merely resemble a critical process are ordinary.
-        assert!(!confirmation_required("dwm-helper.exe", true));
+        // Unknown non-protected path is not classified as a system process.
+        let unknown_path = process_row(2, "chrome.exe", None, Some(10), memory);
+        assert!(!confirmation_required(&unknown_path, true, WINDOWS));
+
+        // Paths inside Windows always require confirmation, even with Shift.
+        let system = process_row(
+            3,
+            "explorer.exe",
+            Some(r"C:\Windows\explorer.exe"),
+            Some(10),
+            memory,
+        );
+        assert!(confirmation_required(&system, true, WINDOWS));
+        assert!(confirmation_required(&system, false, WINDOWS));
+
+        // Protected names always require confirmation, even outside Windows.
+        let protected_unknown = process_row(4, "dwm.exe", None, Some(10), memory);
+        assert!(confirmation_required(&protected_unknown, true, WINDOWS));
+        let protected_outside =
+            process_row(5, "dwm.exe", Some(r"C:\Temp\dwm.exe"), Some(10), memory);
+        assert!(confirmation_required(&protected_outside, true, WINDOWS));
+
+        // Names that merely resemble a protected process are ordinary.
+        let helper = process_row(
+            6,
+            "dwm-helper.exe",
+            Some(r"C:\Apps\dwm-helper.exe"),
+            Some(10),
+            memory,
+        );
+        assert!(!confirmation_required(&helper, true, WINDOWS));
+    }
+
+    #[test]
+    fn batch_hog_targets_exclude_system_processes_and_missing_identity() {
+        const WINDOWS: &str = r"C:\Windows";
+        let rows = vec![
+            process_row(
+                1,
+                "chrome.exe",
+                Some(r"C:\Apps\chrome.exe"),
+                Some(10),
+                Reading::Value(1),
+            ),
+            process_row(
+                2,
+                "chrome.exe",
+                Some(r"C:\Windows\chrome.exe"),
+                Some(10),
+                Reading::Value(1),
+            ),
+            process_row(
+                3,
+                "discord.exe",
+                Some(r"C:\Users\user\AppData\discord.exe"),
+                Some(10),
+                Reading::Value(1),
+            ),
+            process_row(
+                4,
+                "firefox.exe",
+                Some(r"C:\Apps\firefox.exe"),
+                Some(10),
+                Reading::Value(1),
+            ),
+            process_row(5, "spotify.exe", None, Some(10), Reading::Value(1)),
+            process_row(
+                6,
+                "msedge.exe",
+                Some(r"C:\Apps\msedge.exe"),
+                None,
+                Reading::Value(1),
+            ),
+        ];
+
+        let targets = batch_hog_targets(&rows, WINDOWS);
+        let pids: Vec<u32> = targets.iter().map(|row| row.pid).collect();
+        assert_eq!(pids, vec![1, 3, 5]);
+    }
+
+    #[test]
+    fn process_group_sum_marks_incomplete_and_unavailable_readings() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(
+            format_process_group_sum(ProcessMemoryAggregate::Complete(3 * GIB / 2)),
+            "1.50 GiB"
+        );
+        assert_eq!(
+            format_process_group_sum(ProcessMemoryAggregate::Partial {
+                known: 3 * GIB / 2,
+                missing: 2,
+            }),
+            "1.50 GiB+ (2 N/A)"
+        );
+        assert_eq!(
+            format_process_group_sum(ProcessMemoryAggregate::Unavailable { missing: 2 }),
+            "N/A"
+        );
+        assert!(
+            process_group_sum_detail(ProcessMemoryAggregate::Partial {
+                known: GIB,
+                missing: 1,
+            })
+            .contains("not counted as zero")
+        );
+        assert!(
+            process_group_sum_detail(ProcessMemoryAggregate::Unavailable { missing: 1 })
+                .contains("not counted as zero")
+        );
+    }
+
+    fn process_row(
+        pid: u32,
+        name: &str,
+        path: Option<&str>,
+        start_time: Option<u64>,
+        memory: Reading<u64>,
+    ) -> ProcessRow {
+        ProcessRow {
+            pid,
+            name: Some(name.to_string()),
+            path: path.map(str::to_string),
+            start_time,
+            memory,
+            source: None,
+        }
     }
 }

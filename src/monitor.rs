@@ -13,14 +13,14 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use nvml_wrapper::enums::device::UsedGpuMemory;
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System, UpdateKind};
 
 use crate::error::{Backend, Diagnostic, DiagnosticCategory, ErrorCode};
 use crate::gpu::{self, AdapterMemoryCounters, ProcessMemoryCounter, ProcessMemoryCounters};
 use crate::model::{
     AdapterDescriptor, AdapterLuid, AdapterPoll, AppSnapshot, DiscoveryResult, MemoryReadings,
     MetadataFreshness, NvmlAdapterIdentity, NvmlDeviceMetadata, ProcessData, ProcessRow, Reading,
-    Source, UnavailableReason, Vendor, build_app_snapshot,
+    Source, UnavailableReason, Vendor, build_app_snapshot, normalize_exe_name,
 };
 use crate::nvml_backend::{self, NvmlState};
 
@@ -31,15 +31,6 @@ pub const HOG_EXECUTABLES: [&str; 5] = [
     "discord.exe",
     "steamwebhelper.exe",
     "spotify.exe",
-];
-pub const CRITICAL_EXECUTABLES: [&str; 7] = [
-    "dwm.exe",
-    "csrss.exe",
-    "wininit.exe",
-    "services.exe",
-    "lsass.exe",
-    "winlogon.exe",
-    "smss.exe",
 ];
 
 const KIB: u64 = 1024;
@@ -626,14 +617,16 @@ impl NvidiaCompat {
         let mut rows = Vec::with_capacity(pids.len());
         if !pids.is_empty() {
             match System::new_with_specifics(
-                RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing()),
+                RefreshKind::nothing().with_processes(
+                    ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+                ),
             ) {
                 Ok(mut system) => {
                     let sys_pids: Vec<Pid> = pids.iter().copied().map(Pid::from_u32).collect();
                     system.refresh_processes_specifics(
                         ProcessesToUpdate::Some(&sys_pids),
                         true,
-                        ProcessRefreshKind::nothing(),
+                        ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
                     );
 
                     for pid in pids {
@@ -659,6 +652,7 @@ impl NvidiaCompat {
                         rows.push(ProcessRow {
                             pid,
                             name: Some(name),
+                            path: process_exe_path(process.exe()),
                             start_time: Some(process.start_time()),
                             memory: match vram {
                                 Some(bytes) => Reading::Value(*bytes),
@@ -795,7 +789,9 @@ impl WindowsProcessCompat {
         let mut rows = Vec::with_capacity(entries.len());
         if !entries.is_empty() {
             match System::new_with_specifics(
-                RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing()),
+                RefreshKind::nothing().with_processes(
+                    ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+                ),
             ) {
                 Ok(mut system) => {
                     let sys_pids: Vec<Pid> =
@@ -803,7 +799,7 @@ impl WindowsProcessCompat {
                     system.refresh_processes_specifics(
                         ProcessesToUpdate::Some(&sys_pids),
                         true,
-                        ProcessRefreshKind::nothing(),
+                        ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
                     );
                     for (pid, bytes) in entries {
                         let Some(process) = system.process(Pid::from_u32(pid)) else {
@@ -818,6 +814,7 @@ impl WindowsProcessCompat {
                         rows.push(ProcessRow {
                             pid,
                             name: Some(name),
+                            path: process_exe_path(process.exe()),
                             start_time: Some(process.start_time()),
                             memory: Reading::Value(bytes),
                             source: Some(Source::PdhProcessMemory),
@@ -968,6 +965,11 @@ fn merge_memory(rows: &mut BTreeMap<u32, Option<u64>>, pid: u32, bytes: Option<u
         .or_insert(bytes);
 }
 
+fn process_exe_path(path: Option<&std::path::Path>) -> Option<String> {
+    path.map(|path| path.to_string_lossy().into_owned())
+        .filter(|path| !path.is_empty())
+}
+
 fn sort_rows(rows: &mut [ProcessRow]) {
     rows.sort_by(|a, b| {
         let a_value = a.memory.value().copied();
@@ -987,22 +989,9 @@ fn sort_rows(rows: &mut [ProcessRow]) {
     });
 }
 
-/// Returns the base executable name in lowercase.
-pub fn normalize_exe_name(name: &str) -> String {
-    name.rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(name)
-        .to_ascii_lowercase()
-}
-
 pub fn is_hog(name: &str) -> bool {
     let base = normalize_exe_name(name);
     HOG_EXECUTABLES.contains(&base.as_str())
-}
-
-pub fn is_critical_process(name: &str) -> bool {
-    let base = normalize_exe_name(name);
-    CRITICAL_EXECUTABLES.contains(&base.as_str())
 }
 
 /// GPU usage as a raw fraction of capacity. The result is not clamped and may
@@ -1071,11 +1060,13 @@ pub fn format_reading_short(reading: Reading<u64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::is_protected_process_name;
 
     fn row(pid: u32, name: &str, vram: Option<u64>, start_time: u64) -> ProcessRow {
         ProcessRow {
             pid,
             name: Some(name.to_string()),
+            path: None,
             start_time: Some(start_time),
             memory: match vram {
                 Some(bytes) => Reading::Value(bytes),
@@ -1128,7 +1119,7 @@ mod tests {
     }
 
     #[test]
-    fn classifies_hogs_and_critical_processes() {
+    fn classifies_hogs_and_protected_processes() {
         assert!(is_hog("chrome.exe"));
         assert!(is_hog(
             "C:\\Program Files\\Google\\Chrome\\Application\\CHROME.EXE"
@@ -1137,9 +1128,11 @@ mod tests {
         assert!(!is_hog("notchrome.exe"));
         assert!(!is_hog("firefox.exe"));
 
-        assert!(is_critical_process("dwm.exe"));
-        assert!(is_critical_process("C:\\Windows\\System32\\LSASS.EXE"));
-        assert!(!is_critical_process("explorer.exe"));
+        assert!(is_protected_process_name("dwm.exe"));
+        assert!(is_protected_process_name(
+            "C:\\Windows\\System32\\LSASS.EXE"
+        ));
+        assert!(!is_protected_process_name("explorer.exe"));
     }
 
     #[test]
@@ -1529,6 +1522,7 @@ mod tests {
         let rows = vec![ProcessRow {
             pid: 123,
             name: Some("app.exe".to_string()),
+            path: Some(r"C:\Apps\app.exe".to_string()),
             start_time: Some(42),
             memory: Reading::Value(1536),
             source: Some(Source::PdhProcessMemory),
