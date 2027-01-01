@@ -7,8 +7,8 @@ use eframe::egui::{
 };
 
 use crate::model::{
-    AdapterSnapshot, AppSnapshot, AppState, MetadataFreshness, PerProcessSource, ProcessData,
-    ProcessRow, Reading, per_process_source,
+    AdapterSnapshot, AppSnapshot, AppState, MemoryModel, MetadataFreshness, PerProcessSource,
+    ProcessData, ProcessRow, Reading, Vendor, per_process_source,
 };
 use crate::monitor::{self, Monitor, UsageBar, is_critical_process, is_hog};
 use crate::platform::{self, KillError};
@@ -996,6 +996,27 @@ fn draw_hogs_button(ui: &mut Ui, snapshot: Option<&AppSnapshot>, actions: &mut U
     24.0
 }
 
+fn process_memory_hover_text(adapter: &AdapterSnapshot) -> &'static str {
+    if adapter.vendor() == Vendor::Nvidia {
+        return "Dedicated GPU memory used by this process";
+    }
+    match adapter.memory_model() {
+        MemoryModel::Discrete => "Dedicated GPU memory used by this process",
+        MemoryModel::Unified => "Shared GPU memory used by this process",
+        MemoryModel::Unknown => {
+            "Dedicated GPU memory used by this process (memory model Unknown; Windows GPU Process Memory Dedicated Usage)"
+        }
+    }
+}
+
+fn process_counter_description(adapter: &AdapterSnapshot) -> &'static str {
+    match adapter.memory_model() {
+        MemoryModel::Discrete => "Dedicated Usage",
+        MemoryModel::Unified => "Shared Usage",
+        MemoryModel::Unknown => "Dedicated Usage (memory model Unknown)",
+    }
+}
+
 fn process_unavailable_detail(reason: crate::model::UnavailableReason) -> &'static str {
     use crate::model::UnavailableReason;
     match reason {
@@ -1103,8 +1124,9 @@ fn draw_process_list(
     }
 
     ui.spacing_mut().item_spacing.y = 2.0;
+    let memory_hover = process_memory_hover_text(adapter);
     for row in visible {
-        if draw_process_row(ui, row) {
+        if draw_process_row(ui, row, memory_hover) {
             actions.kill_row = Some((row.clone(), shift));
         }
     }
@@ -1117,7 +1139,7 @@ fn empty_state(ui: &mut Ui, message: &str) {
     });
 }
 
-fn draw_process_row(ui: &mut Ui, row: &ProcessRow) -> bool {
+fn draw_process_row(ui: &mut Ui, row: &ProcessRow, memory_hover: &str) -> bool {
     let name = row.display_name();
     let hog = is_hog(name);
     ui.horizontal(|ui| {
@@ -1184,7 +1206,7 @@ fn draw_process_row(ui: &mut Ui, row: &ProcessRow) -> bool {
             ),
             Align::RIGHT,
         )
-        .on_hover_text("Dedicated GPU memory used by this process");
+        .on_hover_text(memory_hover);
 
         let enabled = row.can_terminate();
         let response =
@@ -1387,11 +1409,20 @@ fn default_footer(snapshot: Option<&AppSnapshot>) -> FooterLine {
                 ),
                 PerProcessSource::WindowsCounters => (
                     "Per-process VRAM via Windows GPU counters · updates every 1 s",
-                    format!(
-                        "Values come from the Windows GPU Process Memory counters for this adapter. Capacity shown: {} ({}).",
-                        adapter.primary_capacity().basis.label(),
-                        adapter.primary_capacity().basis.description(),
-                    ),
+                    if adapter.vendor() == Vendor::Nvidia {
+                        format!(
+                            "Values come from the Windows GPU Process Memory counters for this adapter. Capacity shown: {} ({}).",
+                            adapter.primary_capacity().basis.label(),
+                            adapter.primary_capacity().basis.description(),
+                        )
+                    } else {
+                        format!(
+                            "Values come from the Windows GPU Process Memory {} counter for this adapter. Capacity shown: {} ({}).",
+                            process_counter_description(adapter),
+                            adapter.primary_capacity().basis.label(),
+                            adapter.primary_capacity().basis.description(),
+                        )
+                    },
                 ),
                 PerProcessSource::Mixed => (
                     "Per-process VRAM from NVML + Windows counters · updates every 1 s",
@@ -1862,6 +1893,69 @@ mod tests {
         assert!(footer.text.contains("GPU data limited"));
         assert!(footer.detail.contains("Terminated chrome.exe (PID 42)"));
         assert!(footer.detail.contains("NVML device total refresh failed"));
+    }
+
+    #[test]
+    fn process_memory_labels_follow_memory_model_and_keep_nvidia_dedicated() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let nvidia = AppSnapshot::ready(vec![adapter_snapshot(
+            "NVIDIA GeForce RTX 4060 Ti",
+            0x10DE,
+            MemoryModel::Discrete,
+            8 * GIB,
+            Reading::Value(GIB),
+            ProcessData::Unavailable(UnavailableReason::NotImplemented),
+        )]);
+        assert_eq!(
+            process_memory_hover_text(&nvidia.adapters[0]),
+            "Dedicated GPU memory used by this process"
+        );
+
+        let amd = AppSnapshot::ready(vec![adapter_snapshot(
+            "AMD Radeon RX 7700 XT",
+            0x1002,
+            MemoryModel::Discrete,
+            12 * GIB,
+            Reading::Value(GIB),
+            ProcessData::Unavailable(UnavailableReason::NotImplemented),
+        )]);
+        assert_eq!(
+            process_memory_hover_text(&amd.adapters[0]),
+            "Dedicated GPU memory used by this process"
+        );
+        assert_eq!(
+            process_counter_description(&amd.adapters[0]),
+            "Dedicated Usage"
+        );
+
+        let intel = AppSnapshot::ready(vec![adapter_snapshot(
+            "Intel(R) UHD Graphics 770",
+            0x8086,
+            MemoryModel::Unified,
+            16 * GIB,
+            Reading::Value(GIB),
+            ProcessData::Unavailable(UnavailableReason::NotImplemented),
+        )]);
+        assert_eq!(
+            process_memory_hover_text(&intel.adapters[0]),
+            "Shared GPU memory used by this process"
+        );
+        assert_eq!(
+            process_counter_description(&intel.adapters[0]),
+            "Shared Usage"
+        );
+
+        let unknown = AppSnapshot::ready(vec![adapter_snapshot(
+            "AMD Unknown Adapter",
+            0x1002,
+            MemoryModel::Unknown,
+            8 * GIB,
+            Reading::Value(GIB),
+            ProcessData::Unavailable(UnavailableReason::NotImplemented),
+        )]);
+        assert!(process_memory_hover_text(&unknown.adapters[0]).contains("Dedicated Usage"));
+        assert!(process_memory_hover_text(&unknown.adapters[0]).contains("Unknown"));
+        assert!(process_counter_description(&unknown.adapters[0]).contains("Dedicated Usage"));
     }
 
     #[test]

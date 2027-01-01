@@ -16,7 +16,7 @@ use nvml_wrapper::enums::device::UsedGpuMemory;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
 
 use crate::error::{Backend, Diagnostic, DiagnosticCategory, ErrorCode};
-use crate::gpu::{self, AdapterMemoryCounters, ProcessMemoryCounters};
+use crate::gpu::{self, AdapterMemoryCounters, ProcessMemoryCounter, ProcessMemoryCounters};
 use crate::model::{
     AdapterDescriptor, AdapterLuid, AdapterPoll, AppSnapshot, DiscoveryResult, MemoryReadings,
     MetadataFreshness, NvmlAdapterIdentity, NvmlDeviceMetadata, ProcessData, ProcessRow, Reading,
@@ -161,6 +161,7 @@ struct Worker {
     last_discovery: Option<Instant>,
     counters: Option<AdapterMemoryCounters>,
     nvidia: Option<NvidiaCompat>,
+    windows_processes: Option<WindowsProcessCompat>,
     force_rediscovery: bool,
     last_unknown_pdh_luids: BTreeSet<AdapterLuid>,
 }
@@ -172,6 +173,7 @@ impl Worker {
             last_discovery: None,
             counters: None,
             nvidia: None,
+            windows_processes: None,
             force_rediscovery: false,
             last_unknown_pdh_luids: BTreeSet::new(),
         }
@@ -201,14 +203,18 @@ impl Worker {
         let new_primary = primary_identity(&new_discovery);
         if old_primary != new_primary {
             self.nvidia = None;
-        } else if let (Some(compat), Some(descriptor)) = (
-            self.nvidia.as_mut(),
-            new_discovery
-                .adapters
-                .iter()
-                .find(|adapter| adapter.is_primary),
-        ) {
-            compat.on_rediscovery(descriptor.clone());
+            self.windows_processes = None;
+        } else if let Some(descriptor) = new_discovery
+            .adapters
+            .iter()
+            .find(|adapter| adapter.is_primary)
+        {
+            if let Some(compat) = self.nvidia.as_mut() {
+                compat.on_rediscovery(descriptor.clone());
+            }
+            if let Some(compat) = self.windows_processes.as_mut() {
+                compat.on_rediscovery(descriptor.clone());
+            }
         }
         self.force_rediscovery = has_device_removed(&new_discovery);
         self.counters = if new_discovery.adapters.is_empty() {
@@ -300,9 +306,14 @@ impl Worker {
             .as_ref()
             .expect("discovery populated before snapshot build");
         let nvidia = &mut self.nvidia;
+        let windows_processes = &mut self.windows_processes;
         build_app_snapshot(discovery, &memory, |descriptor| {
             if adapter_uses_nvml(descriptor) {
                 let compat = nvidia.get_or_insert_with(|| NvidiaCompat::new(descriptor.clone()));
+                compat.poll()
+            } else if adapter_uses_windows_processes(descriptor) {
+                let compat = windows_processes
+                    .get_or_insert_with(|| WindowsProcessCompat::new(descriptor.clone()));
                 compat.poll()
             } else {
                 AdapterPoll::processes_unavailable(UnavailableReason::NotImplemented)
@@ -315,6 +326,12 @@ impl Worker {
 /// independent of NVML.
 fn adapter_uses_nvml(descriptor: &AdapterDescriptor) -> bool {
     descriptor.is_primary && descriptor.vendor == Vendor::Nvidia
+}
+
+/// AMD and Intel primary adapters read per-process memory from the matching
+/// PDH `GPU Process Memory` counter selected by their memory model.
+fn adapter_uses_windows_processes(descriptor: &AdapterDescriptor) -> bool {
+    descriptor.is_primary && matches!(descriptor.vendor, Vendor::Amd | Vendor::Intel)
 }
 
 fn primary_identity(discovery: &DiscoveryResult) -> Option<NvmlAdapterIdentity> {
@@ -678,6 +695,169 @@ impl NvidiaCompat {
             nvml_device_metadata: self.nvml_device_metadata(),
         }
     }
+}
+
+/// AMD/Intel per-process reader using the PDH `GPU Process Memory` counter
+/// selected by the primary adapter's memory model. It never mixes dedicated and
+/// shared usage and reports unavailable/no-data states instead of zero.
+struct WindowsProcessCompat {
+    adapter: AdapterDescriptor,
+    counters: Option<ProcessMemoryCounters>,
+    counters_attempted: bool,
+    counters_diagnostic: Option<Diagnostic>,
+}
+
+impl WindowsProcessCompat {
+    fn new(adapter: AdapterDescriptor) -> Self {
+        Self {
+            adapter,
+            counters: None,
+            counters_attempted: false,
+            counters_diagnostic: None,
+        }
+    }
+
+    fn on_rediscovery(&mut self, adapter: AdapterDescriptor) {
+        let counter_changed = ProcessMemoryCounter::for_memory_model(self.adapter.memory_model)
+            != ProcessMemoryCounter::for_memory_model(adapter.memory_model);
+        self.adapter = adapter;
+        if counter_changed || self.counters.is_none() {
+            self.counters = None;
+            self.counters_attempted = false;
+            self.counters_diagnostic = None;
+        }
+    }
+
+    fn ensure_counters(&mut self) {
+        if self.counters_attempted {
+            return;
+        }
+        self.counters_attempted = true;
+        match ProcessMemoryCounters::new_for_model(self.adapter.luid, self.adapter.memory_model) {
+            Ok(counters) => self.counters = Some(counters),
+            Err(error) => {
+                self.counters_diagnostic = Some(
+                    Diagnostic::new(
+                        DiagnosticCategory::Driver,
+                        "ProcessMemoryCounters::new",
+                        Backend::Pdh,
+                        format!("Windows GPU process counters unavailable: {error}"),
+                    )
+                    .with_adapter(self.adapter.luid)
+                    .with_retryable(true),
+                );
+            }
+        }
+    }
+
+    fn poll(&mut self) -> AdapterPoll {
+        self.ensure_counters();
+        let mut diagnostics = Vec::new();
+        let Some(counters) = self.counters.as_ref() else {
+            if let Some(diagnostic) = &self.counters_diagnostic {
+                diagnostics.push(diagnostic.clone());
+            }
+            return AdapterPoll {
+                processes: ProcessData::Unavailable(UnavailableReason::CounterMissing),
+                diagnostics,
+                nvml_device_metadata: None,
+            };
+        };
+
+        let by_pid = match counters.read() {
+            Ok(by_pid) => by_pid,
+            Err(error) => {
+                diagnostics.push(
+                    Diagnostic::new(
+                        DiagnosticCategory::Driver,
+                        "ProcessMemoryCounters::read",
+                        Backend::Pdh,
+                        format!("Windows GPU process counters unavailable: {error}"),
+                    )
+                    .with_adapter(self.adapter.luid)
+                    .with_retryable(true),
+                );
+                return AdapterPoll {
+                    processes: ProcessData::Unavailable(UnavailableReason::CounterMissing),
+                    diagnostics,
+                    nvml_device_metadata: None,
+                };
+            }
+        };
+
+        let current_pid = std::process::id();
+        let mut entries: Vec<(u32, u64)> = by_pid
+            .into_iter()
+            .filter(|(pid, _)| *pid != 0 && *pid != 4 && *pid != current_pid)
+            .collect();
+        entries.sort_unstable_by_key(|(pid, _)| *pid);
+
+        let mut rows = Vec::with_capacity(entries.len());
+        if !entries.is_empty() {
+            match System::new_with_specifics(
+                RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing()),
+            ) {
+                Ok(mut system) => {
+                    let sys_pids: Vec<Pid> =
+                        entries.iter().map(|(pid, _)| Pid::from_u32(*pid)).collect();
+                    system.refresh_processes_specifics(
+                        ProcessesToUpdate::Some(&sys_pids),
+                        true,
+                        ProcessRefreshKind::nothing(),
+                    );
+                    for (pid, bytes) in entries {
+                        let Some(process) = system.process(Pid::from_u32(pid)) else {
+                            continue;
+                        };
+                        let name = process.name().to_string_lossy().into_owned();
+                        let name = if name.is_empty() {
+                            "unknown".to_string()
+                        } else {
+                            name
+                        };
+                        rows.push(ProcessRow {
+                            pid,
+                            name: Some(name),
+                            start_time: Some(process.start_time()),
+                            memory: Reading::Value(bytes),
+                            source: Some(Source::PdhProcessMemory),
+                        });
+                    }
+                }
+                Err(error) => {
+                    diagnostics.push(
+                        Diagnostic::new(
+                            DiagnosticCategory::ProcessEnumeration,
+                            "sysinfo refresh",
+                            Backend::Process,
+                            format!("Process lookup failed: {error}"),
+                        )
+                        .with_adapter(self.adapter.luid)
+                        .with_retryable(true),
+                    );
+                    return AdapterPoll {
+                        processes: ProcessData::Unavailable(UnavailableReason::NoData),
+                        diagnostics,
+                        nvml_device_metadata: None,
+                    };
+                }
+            }
+        }
+
+        sort_rows(&mut rows);
+        AdapterPoll {
+            processes: windows_process_data(rows),
+            diagnostics,
+            nvml_device_metadata: None,
+        }
+    }
+}
+
+fn windows_process_data(rows: Vec<ProcessRow>) -> ProcessData {
+    if rows.is_empty() {
+        return ProcessData::Unavailable(UnavailableReason::NoData);
+    }
+    ProcessData::Available(rows)
 }
 
 fn query_nvml_device_total(state: &NvmlState) -> Result<u64, Diagnostic> {
@@ -1333,5 +1513,28 @@ mod tests {
         assert!(!adapter_uses_nvml(&make(0x10DE, false)));
         assert!(!adapter_uses_nvml(&make(0x1002, true)));
         assert!(!adapter_uses_nvml(&make(0x8086, true)));
+
+        assert!(!adapter_uses_windows_processes(&make(0x10DE, true)));
+        assert!(adapter_uses_windows_processes(&make(0x1002, true)));
+        assert!(!adapter_uses_windows_processes(&make(0x1002, false)));
+        assert!(adapter_uses_windows_processes(&make(0x8086, true)));
+    }
+
+    #[test]
+    fn windows_process_data_reports_unavailable_when_no_rows_exist() {
+        let empty = windows_process_data(Vec::new());
+        assert_eq!(empty, ProcessData::Unavailable(UnavailableReason::NoData));
+        assert!(!empty.is_available());
+
+        let rows = vec![ProcessRow {
+            pid: 123,
+            name: Some("app.exe".to_string()),
+            start_time: Some(42),
+            memory: Reading::Value(1536),
+            source: Some(Source::PdhProcessMemory),
+        }];
+        let available = windows_process_data(rows.clone());
+        assert!(available.is_available());
+        assert_eq!(available.rows(), Some(rows.as_slice()));
     }
 }

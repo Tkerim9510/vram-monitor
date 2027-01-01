@@ -32,8 +32,9 @@ use windows::core::{HRESULT, PCSTR, PCWSTR, PWSTR, w};
 use crate::error::{Backend, Diagnostic, DiagnosticCategory, DiagnosticId, ErrorCode};
 use crate::model::{
     AdapterDescriptor, AdapterIds, AdapterLuid, AdapterMemoryReading, AdapterTotals, AdapterTraits,
-    DiscoveryResult, MemoryReadings, PrimarySelectionPolicy, Reading, StableAdapterKey,
-    UnavailableReason, parse_adapter_instance, parse_process_instance, select_primary_index,
+    DiscoveryResult, MemoryModel, MemoryReadings, PrimarySelectionPolicy, Reading,
+    StableAdapterKey, UnavailableReason, parse_adapter_instance, parse_process_instance,
+    select_primary_index,
 };
 
 const ADAPTERTYPE_RENDER_SUPPORTED: u32 = 1 << 0;
@@ -56,7 +57,8 @@ const PDH_CSTATUS_NO_OBJECT: u32 = 0xC000_0BB8;
 const PDH_CSTATUS_NO_COUNTER: u32 = 0xC000_0BB9;
 const PDH_CSTATUS_NO_COUNTERNAME: u32 = 0xC000_0BBF;
 const PDH_INVALID_PATH: u32 = 0xC000_0BC4;
-const GPU_PROCESS_MEMORY_PATH: PCWSTR = w!("\\GPU Process Memory(*)\\Dedicated Usage");
+const GPU_PROCESS_MEMORY_DEDICATED_PATH: PCWSTR = w!("\\GPU Process Memory(*)\\Dedicated Usage");
+const GPU_PROCESS_MEMORY_SHARED_PATH: PCWSTR = w!("\\GPU Process Memory(*)\\Shared Usage");
 const GPU_ADAPTER_DEDICATED_PATH: PCWSTR = w!("\\GPU Adapter Memory(*)\\Dedicated Usage");
 const GPU_ADAPTER_SHARED_PATH: PCWSTR = w!("\\GPU Adapter Memory(*)\\Shared Usage");
 const DXCORE_DLL_NAME: PCWSTR = w!("dxcore.dll");
@@ -824,6 +826,39 @@ impl Drop for AdapterMemoryCounters {
     }
 }
 
+/// Which PDH `GPU Process Memory` counter matches an adapter's memory model.
+/// Discrete adapters use dedicated usage, unified adapters use shared usage,
+/// and unknown models keep dedicated usage with an explicit label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessMemoryCounter {
+    Dedicated,
+    Shared,
+}
+
+impl ProcessMemoryCounter {
+    pub const fn for_memory_model(model: MemoryModel) -> Self {
+        match model {
+            MemoryModel::Unified => Self::Shared,
+            MemoryModel::Discrete | MemoryModel::Unknown => Self::Dedicated,
+        }
+    }
+
+    const fn path(self) -> PCWSTR {
+        match self {
+            Self::Dedicated => GPU_PROCESS_MEMORY_DEDICATED_PATH,
+            Self::Shared => GPU_PROCESS_MEMORY_SHARED_PATH,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dedicated => "Dedicated Usage",
+            Self::Shared => "Shared Usage",
+        }
+    }
+}
+
 /// Legacy NVIDIA per-process dedicated-memory reader used as a compatibility
 /// path until the vendor-neutral process backend lands.
 pub struct ProcessMemoryCounters {
@@ -833,15 +868,33 @@ pub struct ProcessMemoryCounters {
 }
 
 impl ProcessMemoryCounters {
+    /// Compatibility constructor for the existing NVIDIA dedicated-memory path.
     pub fn new(adapter_luid: AdapterLuid) -> Result<Self, String> {
+        Self::new_with_counter(adapter_luid, ProcessMemoryCounter::Dedicated)
+    }
+
+    /// Selects dedicated or shared usage according to the adapter memory model.
+    pub fn new_for_model(
+        adapter_luid: AdapterLuid,
+        memory_model: MemoryModel,
+    ) -> Result<Self, String> {
+        Self::new_with_counter(
+            adapter_luid,
+            ProcessMemoryCounter::for_memory_model(memory_model),
+        )
+    }
+
+    fn new_with_counter(
+        adapter_luid: AdapterLuid,
+        counter_kind: ProcessMemoryCounter,
+    ) -> Result<Self, String> {
         let mut query = PDH_HQUERY::default();
         let status = unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut query) };
         if status != PDH_ERROR_SUCCESS {
             return Err(pdh_error("PdhOpenQueryW", status));
         }
         let mut counter = PDH_HCOUNTER::default();
-        let status =
-            unsafe { PdhAddEnglishCounterW(query, GPU_PROCESS_MEMORY_PATH, 0, &mut counter) };
+        let status = unsafe { PdhAddEnglishCounterW(query, counter_kind.path(), 0, &mut counter) };
         if status != PDH_ERROR_SUCCESS {
             unsafe {
                 let _ = PdhCloseQuery(query);
@@ -921,32 +974,47 @@ impl ProcessMemoryCounters {
 
             let mut by_pid: HashMap<u32, u64> = HashMap::new();
             for item in items.iter().take((count as usize).min(items.len())) {
-                if item.FmtValue.CStatus != PDH_STATUS_VALID_DATA
-                    && item.FmtValue.CStatus != PDH_STATUS_NEW_DATA
-                {
-                    continue;
-                }
                 let value = unsafe { item.FmtValue.Anonymous.largeValue };
-                if value <= 0 {
-                    continue;
-                }
-                let Some(name) = pwstr_to_string(item.szName) else {
-                    continue;
-                };
-                let Some(instance) = parse_process_instance(&name) else {
-                    continue;
-                };
-                if instance.luid != self.adapter_luid {
-                    continue;
-                }
-                let entry = by_pid.entry(instance.pid).or_insert(0);
-                *entry = entry.saturating_add(value as u64);
+                let name = pwstr_to_string(item.szName);
+                accumulate_process_counter_item(
+                    &mut by_pid,
+                    self.adapter_luid,
+                    item.FmtValue.CStatus,
+                    value,
+                    name.as_deref(),
+                );
             }
             return Ok(by_pid);
         }
 
         Err("PDH counter instance list kept changing".to_string())
     }
+}
+
+fn accumulate_process_counter_item(
+    by_pid: &mut HashMap<u32, u64>,
+    adapter_luid: AdapterLuid,
+    status: u32,
+    value: i64,
+    name: Option<&str>,
+) {
+    if status != PDH_STATUS_VALID_DATA && status != PDH_STATUS_NEW_DATA {
+        return;
+    }
+    if value <= 0 {
+        return;
+    }
+    let Some(name) = name else {
+        return;
+    };
+    let Some(instance) = parse_process_instance(name) else {
+        return;
+    };
+    if instance.luid != adapter_luid {
+        return;
+    }
+    let entry = by_pid.entry(instance.pid).or_insert(0);
+    *entry = entry.saturating_add(value as u64);
 }
 
 impl Drop for ProcessMemoryCounters {
@@ -1686,6 +1754,102 @@ mod tests {
         assert_eq!(denied, UnavailableReason::AccessDenied);
         let other = pdh_unavailable_reason(0x8000_07D2, DiagnosticId(3));
         assert_eq!(other, UnavailableReason::InitFailed(DiagnosticId(3)));
+    }
+
+    #[test]
+    fn selects_process_memory_counter_for_memory_model() {
+        assert_eq!(
+            ProcessMemoryCounter::for_memory_model(MemoryModel::Discrete),
+            ProcessMemoryCounter::Dedicated
+        );
+        assert_eq!(
+            ProcessMemoryCounter::for_memory_model(MemoryModel::Unified),
+            ProcessMemoryCounter::Shared
+        );
+        assert_eq!(
+            ProcessMemoryCounter::for_memory_model(MemoryModel::Unknown),
+            ProcessMemoryCounter::Dedicated
+        );
+        assert_eq!(ProcessMemoryCounter::Dedicated.label(), "Dedicated Usage");
+        assert_eq!(ProcessMemoryCounter::Shared.label(), "Shared Usage");
+    }
+
+    #[test]
+    fn process_counter_filters_by_adapter_luid_and_skips_invalid_values() {
+        let adapter_luid = AdapterLuid::new(0, 0x14C41);
+        let mut by_pid = HashMap::new();
+        accumulate_process_counter_item(
+            &mut by_pid,
+            adapter_luid,
+            PDH_STATUS_VALID_DATA,
+            1024,
+            Some("pid_100_luid_0x00000000_0x00014C41_phys_0"),
+        );
+        accumulate_process_counter_item(
+            &mut by_pid,
+            adapter_luid,
+            PDH_STATUS_NEW_DATA,
+            512,
+            Some("pid_100_luid_0x00000000_0x00014C41_phys_1"),
+        );
+        accumulate_process_counter_item(
+            &mut by_pid,
+            adapter_luid,
+            PDH_STATUS_VALID_DATA,
+            4096,
+            Some("pid_200_luid_0x00000000_0x00016010_phys_0"),
+        );
+        accumulate_process_counter_item(
+            &mut by_pid,
+            adapter_luid,
+            PDH_STATUS_VALID_DATA,
+            0,
+            Some("pid_300_luid_0x00000000_0x00014C41_phys_0"),
+        );
+        accumulate_process_counter_item(
+            &mut by_pid,
+            adapter_luid,
+            PDH_STATUS_VALID_DATA,
+            -1,
+            Some("pid_400_luid_0x00000000_0x00014C41_phys_0"),
+        );
+        accumulate_process_counter_item(
+            &mut by_pid,
+            adapter_luid,
+            PDH_CSTATUS_NO_COUNTER,
+            2048,
+            Some("pid_500_luid_0x00000000_0x00014C41_phys_0"),
+        );
+        accumulate_process_counter_item(
+            &mut by_pid,
+            adapter_luid,
+            PDH_STATUS_VALID_DATA,
+            2048,
+            Some("not-a-process-instance"),
+        );
+        assert_eq!(by_pid.get(&100), Some(&1536));
+        assert_eq!(by_pid.len(), 1);
+    }
+
+    #[test]
+    fn process_counter_without_matching_data_is_empty_not_zero() {
+        let adapter_luid = AdapterLuid::new(0, 0x14C41);
+        let mut by_pid = HashMap::new();
+        accumulate_process_counter_item(
+            &mut by_pid,
+            adapter_luid,
+            PDH_STATUS_VALID_DATA,
+            4096,
+            Some("pid_200_luid_0x00000000_0x00016010_phys_0"),
+        );
+        accumulate_process_counter_item(
+            &mut by_pid,
+            adapter_luid,
+            PDH_STATUS_VALID_DATA,
+            0,
+            Some("pid_300_luid_0x00000000_0x00014C41_phys_0"),
+        );
+        assert!(by_pid.is_empty());
     }
 
     #[test]

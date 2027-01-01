@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Per-process GPU memory for the primary AMD and Intel adapter via Windows PDH `\GPU Process Memory(*)`, filtered by the primary adapter LUID. `Discrete` adapters use `Dedicated Usage`, `Unified` adapters use `Shared Usage`, and `Unknown` adapters use `Dedicated Usage` with an explicit Unknown-model label.
+- Tests for PDH process-counter selection by memory model, LUID filtering, skipping zero/invalid values, and reporting unavailable/no-data instead of zero.
+
+### Changed
+
+- Per-process memory now distinguishes dedicated and shared labels in the UI and footer, and reports unavailable/no-data states explicitly for AMD and Intel adapters. NVIDIA NVML plus PDH fallback behavior is unchanged.
+- Updated `README.md` to document AMD/Intel per-process memory, counter selection by memory model, and primary-adapter limits.
+
 ## [0.1.1] - 2026-12-31
 
 ### Added

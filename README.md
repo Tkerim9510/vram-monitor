@@ -8,7 +8,7 @@
 
 [![Latest Release](https://img.shields.io/github/v/release/Tkerim9510/vram-monitor)](https://github.com/Tkerim9510/vram-monitor/releases/latest)
 
-VRAM Monitor shows adapter-wide GPU memory usage across Windows GPUs (NVIDIA, AMD, and Intel) with a vendor-neutral adapter model, plus a per-process GPU memory list for the primary NVIDIA adapter, and guarded process-termination controls. It compiles to a single portable Windows executable (~5.2 MiB) with no installer, no console window, no Electron/WebView/.NET/Python runtime, no `nvidia-smi.exe` subprocess, and no telemetry or network activity.
+VRAM Monitor shows adapter-wide GPU memory usage across Windows GPUs (NVIDIA, AMD, and Intel) with a vendor-neutral adapter model, per-process GPU memory for the primary adapter (NVML plus PDH fallback on NVIDIA; PDH counters for AMD and Intel), and guarded process-termination controls. It compiles to a single portable Windows executable (~5.2 MiB) with no installer, no console window, no Electron/WebView/.NET/Python runtime, no `nvidia-smi.exe` subprocess, and no telemetry or network activity.
 
 ## Download
 
@@ -47,7 +47,7 @@ The older `v0.1.0` release predates the checksum, license assets, and release-wo
 - Application version shown in the window title and embedded with product name and copyright in the executable's Windows version metadata.
 - Header showing GPU name, memory model badge, `used / total GiB`, percentage, and a color-coded usage bar (green `< 60%`, amber `60–85%`, red `> 85%`).
 - Clear over-capacity formatting (e.g., `125% (+25% over)`, or `100% of cap (over)` for tiny overages that round to 100%).
-- Per-process GPU memory list (primary NVIDIA adapter only) sorted descending, with `N/A` entries placed last.
+- Per-process GPU memory list for the primary adapter (NVIDIA via NVML + PDH fallback; AMD/Intel via PDH `GPU Process Memory`), sorted descending, with `N/A` entries placed last.
 - Hover a truncated row for the full executable name and PID; hover the footer for backend source, warnings, or error details (active status messages never hide M4 diagnostics).
 - **Kill** button per row with a confirmation dialog (`Shift+Click` skips confirmation for ordinary processes only).
 - **Hogs only** filter and **Kill Background Hogs (N)** batch action targeting `chrome.exe`, `msedge.exe`, `discord.exe`, `steamwebhelper.exe`, and `spotify.exe`.
@@ -65,7 +65,7 @@ The older `v0.1.0` release predates the checksum, license assets, and release-wo
 
 1. Download `vram-monitor.exe` (or build it from source) and place it anywhere you like.
 2. Double-click to run—no installer or console window is opened.
-3. Review total GPU memory at the top and, for the primary NVIDIA adapter, per-process VRAM below (updates every second).
+3. Review total GPU memory at the top and per-process VRAM below for the primary adapter (updates every second).
 4. Click **Kill** on a row and confirm. Hold **Shift** while clicking to skip confirmation for ordinary processes.
 5. Toggle **Hogs only** to show only the five tracked background-hog executables, or click **Kill Background Hogs (N)** to review and terminate them together.
 6. Toggle **Always on top** (current session only) or **Start with Windows** (persisted in your per-user `Run` key).
@@ -109,6 +109,7 @@ A single background worker thread polls once per second, publishes the newest sn
 | Dedicated/shared capacity | DXGI `DedicatedVideoMemory` / `SharedSystemMemory` for every vendor; the gauge, percentages, and overflow math use only this DXGI capacity |
 | Secondary NVIDIA device metadata | NVML `memory_info().total`, refreshed only at rediscovery boundaries and labeled `current`, `stale`, or `unavailable`; shown separately and never used as gauge capacity |
 | Per-process VRAM (primary NVIDIA adapter) | NVML `usedGpuMemory` when available; otherwise Windows PDH `\GPU Process Memory(*)\Dedicated Usage` |
+| Per-process VRAM (primary AMD/Intel adapter) | Windows PDH `\GPU Process Memory(*)` filtered by primary-adapter LUID: `Dedicated Usage` for `Discrete`, `Shared Usage` for `Unified`, and `Dedicated Usage` with an explicit Unknown-model label for `Unknown` |
 | Executable names & start times | `sysinfo`, refreshing only the PIDs returned by GPU queries (only on the primary adapter's process path) |
 | Per-user autostart setting | Windows Registry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`) |
 | Verified termination | Win32 `OpenProcess`, `GetProcessTimes`, `TerminateProcess` |
@@ -151,13 +152,21 @@ If NVML fails to initialize for the primary NVIDIA adapter, the worker retries a
 
 Values represent **dedicated** GPU memory. They closely match Task Manager's per-process "Dedicated GPU memory" column, though minor differences are expected because each tool samples counters at slightly different moments.
 
+For the primary AMD or Intel adapter, VRAM Monitor uses Windows PDH `\GPU Process Memory(*)` with the same primary-adapter LUID filter and chooses exactly one counter from the adapter's memory model:
+
+- **Discrete:** `Dedicated Usage`, shown as dedicated GPU memory.
+- **Unified:** `Shared Usage`, shown as shared GPU memory.
+- **Unknown:** `Dedicated Usage`, explicitly labeled as dedicated with an Unknown memory model; shared usage is never substituted.
+
+Dedicated and shared counters are never mixed in the same list. If the selected counter is unavailable, returns no data, or cannot be opened, the UI reports the per-process list as unavailable (or `N/A` where a row exists) instead of substituting `0`. NVIDIA behavior is unchanged: the primary NVIDIA adapter continues to use NVML when available and falls back to PDH `Dedicated Usage`.
+
 If a backend cannot provide a value, the UI reports it as unavailable (`N/A` per row or diagnostic footer details on hover) rather than showing fabricated or mismatched data.
 
 ## Known limitations & validation status
 
-- **Per-process monitoring is wired only for the primary NVIDIA adapter** in this build (NVML plus PDH fallback). AMD and Intel adapter capacity/usage paths are vendor-neutral and do not call NVML, but their per-process monitoring is not implemented yet.
+- **Per-process monitoring applies only to the selected primary adapter.** NVIDIA uses NVML plus PDH fallback; AMD and Intel use PDH `GPU Process Memory` only (no NVML), with `Dedicated Usage` for Discrete, `Shared Usage` for Unified, and `Dedicated Usage` with an explicit label for Unknown. Other discovered adapters remain in the internal inventory but do not get process lists in this build.
 - **Windows 10/11 x64** only; requires an OpenGL 3.3-capable driver.
-- **Hardware validation status:** Verified live on Windows with **NVIDIA GeForce RTX 4060 Ti** + **Intel UHD 770**. **Not yet validated on real AMD hardware** (e.g., RX 7700 XT), **RDP / GPU-P** sessions, **driver reset / hotplug**, or **Windows environments missing `dxcore.dll`**.
+- **Hardware validation status:** Verified live on Windows with **NVIDIA GeForce RTX 4060 Ti** + **Intel UHD 770** for adapter discovery and adapter-wide memory. **AMD and Intel per-process memory paths are covered by unit tests only** (the Intel adapter is not primary on the validation machine); **real AMD hardware** (e.g., RX 7700 XT), **RDP / GPU-P** sessions, **driver reset / hotplug**, and **Windows environments missing `dxcore.dll`** are not yet validated.
 - The `PROCESSES (N)` count in the header always reflects the total number of rows, regardless of the **Hogs only** filter.
 - The compact UI shows only the selected primary adapter; there is no adapter selector yet. Other discovered hardware adapters remain in the internal model.
 - The primary gauge follows the memory model: discrete adapters use PDH dedicated usage with the DXGI WDDM dedicated segment, unified/integrated adapters use PDH shared usage with the DXGI shared system memory limit, and unknown models preserve valid dedicated readings without silently substituting shared memory. NVML device total (which includes reserved memory) is shown only as secondary NVIDIA metadata with current/stale/unavailable freshness. These sources are not interchangeable. PDH usage can still exceed the displayed capacity due to different accounting/instantaneous sampling; it is shown explicitly rather than clamped.
@@ -227,7 +236,7 @@ cargo test probe_hardware_counters -- --ignored --nocapture
 | `src/icon.rs` | Procedural monochrome icon generator (RGBA pixels for window and `.ico` resource) |
 | `src/app.rs` | `egui` UI, styling, over-capacity formatting, confirmation modal, kill/toggle actions, footer status & diagnostics |
 | `src/model.rs` | Vendor-neutral adapter model, `Discrete`/`Unified`/`Unknown` memory-model semantics, capacity capability logic |
-| `src/gpu.rs` | DXGI adapter discovery, dynamic DXCore loading (`LoadLibraryExW`), and PDH GPU memory counters |
+| `src/gpu.rs` | DXGI adapter discovery, dynamic DXCore loading (`LoadLibraryExW`), PDH GPU adapter counters, and PDH process-memory counter selection |
 | `src/nvml_backend.rs` | Optional NVML backend with PCI-based `device_index` validation on rediscovery |
 | `src/monitor.rs` | Background polling thread, gated rediscovery, snapshot merging, `sysinfo` lookup, classification |
 | `src/platform.rs` | PID + creation-time verified termination and `HKCU\...\Run` autostart helper |
