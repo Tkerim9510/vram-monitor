@@ -32,6 +32,7 @@ fn main() {
             .with_min_inner_size([380.0, 420.0])
             .with_max_inner_size([380.0, 420.0])
             .with_resizable(false)
+            .with_maximize_button(false)
             .with_icon(Arc::new(window_icon)),
         renderer: eframe::Renderer::Glow,
         centered: true,

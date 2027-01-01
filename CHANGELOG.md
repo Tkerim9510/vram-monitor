@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2027-01-01
 
 ### Added
 
@@ -13,8 +13,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- The window can no longer be maximized: the maximize button is disabled, and neither title-bar double-click nor Win+Up maximizes the window.
+- Package version bumped to `0.2.0` and package description updated to cover NVIDIA, AMD, and Intel.
+- Documented live verification of the per-process GPU memory list on Intel UHD 770; real AMD hardware has not yet been validated live.
 - Per-process memory now distinguishes dedicated and shared labels in the UI and footer, and reports unavailable/no-data states explicitly for AMD and Intel adapters. NVIDIA NVML plus PDH fallback behavior is unchanged.
-- Updated `README.md` to document AMD/Intel per-process memory, counter selection by memory model, and primary-adapter limits.
+- Updated `README.md` to document AMD/Intel per-process memory, counter selection by memory model, primary-adapter limits, and the current hardware validation status.
 
 ## [0.1.1] - 2026-12-31
 
