@@ -6,9 +6,11 @@ use eframe::egui::{
     ScrollArea, Sense, Stroke, TextStyle, Ui, UiBuilder, Vec2, ViewportCommand,
 };
 
-use crate::monitor::{
-    self, Monitor, PerProcessSource, ProcessRow, Snapshot, is_critical_process, is_hog, usage_ratio,
+use crate::model::{
+    AdapterSnapshot, AppSnapshot, AppState, MetadataFreshness, PerProcessSource, ProcessData,
+    ProcessRow, Reading, per_process_source,
 };
+use crate::monitor::{self, Monitor, UsageBar, is_critical_process, is_hog};
 use crate::platform::{self, KillError};
 
 const BG: Color32 = Color32::from_rgb(15, 18, 24);
@@ -36,7 +38,7 @@ const ROW_KILL_W: f32 = 46.0;
 
 pub struct VramApp {
     monitor: Monitor,
-    snapshot: Option<Snapshot>,
+    snapshot: Option<AppSnapshot>,
     always_on_top: bool,
     start_with_windows: bool,
     hogs_only: bool,
@@ -128,17 +130,28 @@ impl VramApp {
 
         if !batch {
             let row = &targets[0];
-            match platform::terminate_verified(row.pid, row.start_time) {
+            let name = row.display_name();
+            let Some(start_time) = row.start_time else {
+                self.status = Some(StatusMessage::error(
+                    format!("Could not kill {name}: process identity unavailable"),
+                    format!(
+                        "Failed to terminate {name} (PID {}): missing process creation time.",
+                        row.pid
+                    ),
+                ));
+                return;
+            };
+            match platform::terminate_verified(row.pid, start_time) {
                 Ok(()) => {
                     self.monitor.request_refresh();
                     self.status = Some(StatusMessage::success(
-                        format!("Killed {} ({})", row.name, row.pid),
-                        format!("Terminated {} (PID {})", row.name, row.pid),
+                        format!("Killed {name} ({})", row.pid),
+                        format!("Terminated {name} (PID {})", row.pid),
                     ));
                 }
                 Err(error) => {
                     self.status = Some(StatusMessage::error(
-                        format!("Could not kill {}: {error}", row.name),
+                        format!("Could not kill {name}: {error}"),
                         failure_detail(row, &error),
                     ));
                 }
@@ -149,15 +162,26 @@ impl VramApp {
         let total = targets.len();
         let mut succeeded = 0usize;
         let mut failures: Vec<String> = Vec::new();
-        let mut first_failure: Option<(String, KillError)> = None;
+        let mut first_failure: Option<(String, String)> = None;
 
         for row in &targets {
-            match platform::terminate_verified(row.pid, row.start_time) {
+            let name = row.display_name().to_string();
+            let Some(start_time) = row.start_time else {
+                failures.push(format!(
+                    "Failed to terminate {name} (PID {}): process identity unavailable.",
+                    row.pid
+                ));
+                if first_failure.is_none() {
+                    first_failure = Some((name, "process identity unavailable".to_string()));
+                }
+                continue;
+            };
+            match platform::terminate_verified(row.pid, start_time) {
                 Ok(()) => succeeded += 1,
                 Err(error) => {
                     failures.push(failure_detail(row, &error));
                     if first_failure.is_none() {
-                        first_failure = Some((row.name.clone(), error));
+                        first_failure = Some((name, error.to_string()));
                     }
                 }
             }
@@ -176,7 +200,7 @@ impl VramApp {
                 },
                 targets
                     .iter()
-                    .map(|row| format!("{} (PID {})", row.name, row.pid))
+                    .map(|row| format!("{} (PID {})", row.display_name(), row.pid))
                     .collect::<Vec<_>>()
                     .join("\n"),
             ));
@@ -222,11 +246,14 @@ impl VramApp {
                             .color(TEXT),
                     );
 
-                    let any_vram = request.targets.iter().any(|row| row.vram_bytes.is_some());
+                    let any_vram = request
+                        .targets
+                        .iter()
+                        .any(|row| row.memory.is_available());
                     let total_vram: u64 = request
                         .targets
                         .iter()
-                        .filter_map(|row| row.vram_bytes)
+                        .filter_map(|row| row.memory.value().copied())
                         .sum();
                     let summary = if any_vram {
                         format!(
@@ -252,14 +279,15 @@ impl VramApp {
                                     for row in &request.targets {
                                         ui.horizontal(|ui| {
                                             let row_width = ui.available_width();
-                                            let vram = monitor::format_vram_short(row.vram_bytes);
+                                            let vram = monitor::format_reading_short(row.memory);
                                             labeled_cell(
                                                 ui,
                                                 Vec2::new((row_width - 64.0).max(60.0), 16.0),
                                                 Label::new(
                                                     RichText::new(format!(
                                                         "{}  ·  {}",
-                                                        row.name, row.pid
+                                                        row.display_name(),
+                                                        row.pid
                                                     ))
                                                     .size(12.0)
                                                     .color(TEXT),
@@ -298,19 +326,19 @@ impl VramApp {
                             .color(TEXT),
                     );
                     ui.label(
-                        RichText::new(format!("{}  (PID {})", row.name, row.pid))
+                        RichText::new(format!("{}  (PID {})", row.display_name(), row.pid))
                             .size(13.5)
                             .color(TEXT),
                     );
                     ui.label(
                         RichText::new(format!(
                             "VRAM: {}",
-                            monitor::format_vram_short(row.vram_bytes)
+                            monitor::format_reading_short(row.memory)
                         ))
                         .size(12.0)
                         .color(MUTED),
                     );
-                    if is_critical_process(&row.name) {
+                    if is_critical_process(row.display_name()) {
                         ui.label(
                             RichText::new(
                                 "Critical Windows process. Terminating it can freeze or destabilize Windows.",
@@ -378,7 +406,8 @@ fn failure_detail(row: &ProcessRow, error: &KillError) -> String {
     };
     format!(
         "Failed to terminate {} (PID {}): {error}.{hint}",
-        row.name, row.pid
+        row.display_name(),
+        row.pid
     )
 }
 
@@ -411,6 +440,7 @@ impl eframe::App for VramApp {
             },
             detail: status.detail.clone(),
         });
+        let footer = combine_footer(default_footer, status_footer);
 
         Frame::new().fill(BG).inner_margin(12).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -445,9 +475,16 @@ impl eframe::App for VramApp {
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
             ui.painter().rect_filled(separator, 0, CARD_BORDER);
 
-            draw_process_header(ui, snapshot.as_ref(), &mut hogs_only, &mut actions);
-
-            let list_height = draw_hogs_button(ui, snapshot.as_ref(), &mut actions);
+            let no_adapters = matches!(
+                snapshot.as_ref().map(|snapshot| &snapshot.state),
+                Some(AppState::NoAdapters(_))
+            );
+            let list_height = if no_adapters {
+                0.0
+            } else {
+                draw_process_header(ui, snapshot.as_ref(), &mut hogs_only, &mut actions);
+                draw_hogs_button(ui, snapshot.as_ref(), &mut actions)
+            };
 
             let footer_height = 24.0;
             let available = ui.available_height();
@@ -469,7 +506,6 @@ impl eframe::App for VramApp {
                     draw_process_list(ui, snapshot.as_ref(), hogs_only, shift, &mut actions);
                 });
 
-            let footer = status_footer.as_ref().unwrap_or(&default_footer);
             let footer_response = labeled_cell(
                 ui,
                 Vec2::new(ui.available_width(), 16.0),
@@ -522,7 +558,7 @@ impl eframe::App for VramApp {
         }
 
         if let Some((row, shift_clicked)) = actions.kill_row {
-            if !confirmation_required(&row.name, shift_clicked) {
+            if !confirmation_required(row.display_name(), shift_clicked) {
                 self.execute_kill(vec![row], false);
             } else {
                 self.pending_kill = Some(KillRequest {
@@ -613,7 +649,133 @@ fn usage_color(ratio: f32) -> Color32 {
     }
 }
 
-fn draw_header(ui: &mut Ui, snapshot: Option<&Snapshot>) {
+const GIB_F64: f64 = 1024.0 * 1024.0 * 1024.0;
+
+fn ready_adapter(snapshot: Option<&AppSnapshot>) -> Option<&AdapterSnapshot> {
+    let snapshot = snapshot?;
+    is_ready(snapshot)
+        .then(|| snapshot.primary_adapter())
+        .flatten()
+}
+
+fn is_ready(snapshot: &AppSnapshot) -> bool {
+    matches!(snapshot.state, AppState::Ready)
+}
+
+fn header_name(snapshot: Option<&AppSnapshot>) -> String {
+    match snapshot {
+        None => "Detecting GPU…".to_string(),
+        Some(snapshot) => match &snapshot.state {
+            AppState::Detecting => "Detecting GPU…".to_string(),
+            AppState::NoAdapters(_) => "No supported GPU found".to_string(),
+            AppState::Ready => snapshot
+                .primary_adapter()
+                .map(|adapter| adapter.name().to_string())
+                .unwrap_or_else(|| "No supported GPU found".to_string()),
+        },
+    }
+}
+
+fn format_usage_reading(used: Reading<u64>, capacity: Reading<u64>) -> String {
+    match (used, capacity) {
+        (Reading::Value(used), Reading::Value(total)) => monitor::format_usage(used, total),
+        (Reading::Value(used), Reading::Unavailable(_)) => {
+            format!("{:.1} / — GiB", used as f64 / GIB_F64)
+        }
+        (Reading::Unavailable(_), Reading::Value(total)) => {
+            format!("— / {:.1} GiB", total as f64 / GIB_F64)
+        }
+        (Reading::Unavailable(_), Reading::Unavailable(_)) => "— / — GiB".to_string(),
+    }
+}
+
+fn usage_ratio_reading(used: Reading<u64>, capacity: Reading<u64>) -> Option<f32> {
+    let Reading::Value(used) = used else {
+        return None;
+    };
+    let Reading::Value(total) = capacity else {
+        return None;
+    };
+    monitor::usage_ratio(used, total)
+}
+
+fn usage_bar_reading(used: Reading<u64>, capacity: Reading<u64>) -> Option<UsageBar> {
+    let Reading::Value(used) = used else {
+        return None;
+    };
+    let Reading::Value(total) = capacity else {
+        return None;
+    };
+    monitor::usage_bar(used, total)
+}
+
+fn percent_text(ratio: Option<f32>, over_capacity: bool) -> String {
+    match ratio {
+        Some(ratio) if over_capacity => {
+            let total_rounded = ((ratio * 100.0).round() as i64).max(100);
+            let excess_rounded = total_rounded - 100;
+            if excess_rounded >= 1 {
+                format!("{total_rounded}% (+{excess_rounded}% over)")
+            } else {
+                format!("{total_rounded}% of cap (over)")
+            }
+        }
+        Some(ratio) => format!("{:.0}%", ratio * 100.0),
+        None => "—".to_string(),
+    }
+}
+
+fn format_bytes_gib(reading: Reading<u64>) -> String {
+    match reading {
+        Reading::Value(bytes) => format!("{:.2} GiB", bytes as f64 / GIB_F64),
+        Reading::Unavailable(reason) => format!("unavailable ({})", reason.label()),
+    }
+}
+
+fn header_usage_detail(adapter: &AdapterSnapshot) -> String {
+    let mut detail = format!("Memory model: {}", adapter.memory_model().label());
+    detail.push_str(&format!(
+        "\nDedicated: {} ({})",
+        format_usage_reading(adapter.dedicated_used, adapter.dedicated_capacity.total),
+        adapter.dedicated_capacity.basis.label(),
+    ));
+    detail.push_str(&format!(
+        "\nShared: {} ({})",
+        format_usage_reading(adapter.shared_used, adapter.shared_capacity.total),
+        adapter.shared_capacity.basis.label(),
+    ));
+    detail.push_str(&format!(
+        "\nDedicated basis: {}",
+        adapter.dedicated_capacity.basis.description()
+    ));
+    detail.push_str(&format!(
+        "\nShared basis: {}",
+        adapter.shared_capacity.basis.description()
+    ));
+    if let Some(metadata) = adapter.nvml_device_metadata {
+        detail.push_str(&format!(
+            "\nNVML device total (secondary metadata; not used for gauge capacity): {} [{}]",
+            format_bytes_gib(metadata.total),
+            metadata.freshness.label(),
+        ));
+        if metadata.freshness == MetadataFreshness::Stale {
+            detail
+                .push_str(" — latest rediscovery refresh failed; showing last successful reading");
+        }
+    }
+    if let (Reading::Value(used), Reading::Value(total)) =
+        (adapter.primary_used(), adapter.primary_capacity().total)
+        && used > total
+    {
+        detail.push_str(&format!(
+            "\nUsage exceeds reported capacity by {:.2} GiB; PDH usage and DXGI capacity come from different Windows sources and are not clamped.",
+            (used - total) as f64 / GIB_F64
+        ));
+    }
+    detail
+}
+
+fn draw_header(ui: &mut Ui, snapshot: Option<&AppSnapshot>) {
     Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(1.0, CARD_BORDER))
@@ -623,35 +785,91 @@ fn draw_header(ui: &mut Ui, snapshot: Option<&Snapshot>) {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
 
-            let name = snapshot
-                .and_then(|snapshot| snapshot.gpu_name.as_deref())
-                .unwrap_or("NVIDIA GPU");
-            let width = ui.available_width();
-            labeled_cell(
-                ui,
-                Vec2::new(width, 18.0),
-                Label::new(RichText::new(name).size(14.0).strong().color(TEXT)).truncate(),
-                Align::LEFT,
-            );
+            let adapter = ready_adapter(snapshot);
+            let name = header_name(snapshot);
+            let pool = adapter.map(AdapterSnapshot::display_pool);
+            let model_label = adapter
+                .map(|adapter| adapter.memory_model().label())
+                .unwrap_or_default();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let width = ui.available_width();
+                if let Some(pool) = pool {
+                    let pool_width = 64.0;
+                    labeled_cell(
+                        ui,
+                        Vec2::new((width - pool_width - 4.0).max(100.0), 18.0),
+                        Label::new(RichText::new(&name).size(14.0).strong().color(TEXT)).truncate(),
+                        Align::LEFT,
+                    )
+                    .on_hover_text(&name);
+                    let detail = adapter
+                        .map(header_usage_detail)
+                        .unwrap_or_else(|| format!("Memory model: {model_label}"));
+                    labeled_cell(
+                        ui,
+                        Vec2::new(pool_width, 18.0),
+                        Label::new(RichText::new(pool.short_label()).size(10.5).color(MUTED)),
+                        Align::RIGHT,
+                    )
+                    .on_hover_text(format!(
+                        "{} — {} memory model\n{}",
+                        pool.label(),
+                        model_label,
+                        detail
+                    ));
+                } else {
+                    labeled_cell(
+                        ui,
+                        Vec2::new(width, 18.0),
+                        Label::new(RichText::new(&name).size(14.0).strong().color(TEXT)).truncate(),
+                        Align::LEFT,
+                    )
+                    .on_hover_text(&name);
+                }
+            });
 
-            let totals =
-                snapshot.and_then(
-                    |snapshot| match (snapshot.used_bytes, snapshot.total_bytes) {
-                        (Some(used), Some(total)) => Some((used, total)),
-                        _ => None,
-                    },
-                );
-            let ratio = totals.map(|(used, total)| usage_ratio(used, total));
-            let usage_text = totals
-                .map(|(used, total)| monitor::format_usage(used, total))
-                .unwrap_or_else(|| "— / — GiB".to_string());
-            let percent_text = ratio
-                .map(|ratio| format!("{:.0}%", ratio * 100.0))
-                .unwrap_or_else(|| "—".to_string());
-            let percent_color = ratio.map(usage_color).unwrap_or(MUTED);
+            let (usage_text, ratio, bar, over_capacity) = match adapter {
+                Some(adapter) => {
+                    let used = adapter.primary_used();
+                    let capacity = adapter.primary_capacity();
+                    let over_capacity = matches!(
+                        (used, capacity.total),
+                        (Reading::Value(used), Reading::Value(total)) if used > total
+                    );
+                    (
+                        format_usage_reading(used, capacity.total),
+                        usage_ratio_reading(used, capacity.total),
+                        usage_bar_reading(used, capacity.total),
+                        over_capacity,
+                    )
+                }
+                None => ("— / — GiB".to_string(), None, None, false),
+            };
+            let usage_color_value = if over_capacity {
+                RED
+            } else if adapter.is_some_and(|adapter| adapter.primary_used().is_available()) {
+                TEXT
+            } else {
+                MUTED
+            };
+            let percent_text = percent_text(ratio, over_capacity);
+            let percent_color = if over_capacity {
+                RED
+            } else {
+                ratio.map(usage_color).unwrap_or(MUTED)
+            };
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new(usage_text).size(16.0).strong().color(TEXT));
+                let response = ui.label(
+                    RichText::new(usage_text)
+                        .size(16.0)
+                        .strong()
+                        .color(usage_color_value),
+                );
+                if let Some(adapter) = adapter {
+                    response.on_hover_text(header_usage_detail(adapter));
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(percent_text)
@@ -666,41 +884,75 @@ fn draw_header(ui: &mut Ui, snapshot: Option<&Snapshot>) {
             let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 8.0), Sense::hover());
             let painter = ui.painter();
             painter.rect_filled(rect, 4, TRACK);
-            if let Some(ratio) = ratio {
-                let fill_width = rect.width() * ratio;
+            if let Some(bar) = bar {
+                let fill_width = rect.width() * bar.fill_fraction;
                 if fill_width > 0.0 {
                     let fill = egui::Rect::from_min_size(
                         rect.min,
                         Vec2::new(fill_width.clamp(4.0, rect.width()), rect.height()),
                     );
-                    painter.rect_filled(fill, 4, usage_color(ratio));
+                    let bar_color = if bar.over_capacity {
+                        RED
+                    } else {
+                        usage_color(ratio.unwrap_or(0.0))
+                    };
+                    painter.rect_filled(fill, 4, bar_color);
+                }
+                if bar.over_capacity {
+                    // Full red bar with diagonal hatch marks: an explicit
+                    // over-capacity indicator, not a clamped normal gauge.
+                    let clipped = painter.with_clip_rect(rect);
+                    let stripe =
+                        Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 255, 255, 150));
+                    let mut x = rect.left() - rect.height();
+                    while x < rect.right() {
+                        clipped.line_segment(
+                            [
+                                egui::pos2(x, rect.bottom()),
+                                egui::pos2(x + rect.height(), rect.top()),
+                            ],
+                            stripe,
+                        );
+                        x += 8.0;
+                    }
                 }
             }
         });
 }
 
+fn process_header_text(snapshot: Option<&AppSnapshot>) -> String {
+    let processes = snapshot
+        .filter(|snapshot| is_ready(snapshot))
+        .and_then(AppSnapshot::process_data);
+    match processes {
+        Some(ProcessData::Available(rows)) => format!("PROCESSES ({})", rows.len()),
+        Some(ProcessData::Unavailable(_)) | None => "PROCESSES —".to_string(),
+    }
+}
+
 fn draw_process_header(
     ui: &mut Ui,
-    snapshot: Option<&Snapshot>,
+    snapshot: Option<&AppSnapshot>,
     hogs_only: &mut bool,
     actions: &mut UiActions,
 ) {
-    let count = snapshot.map(|snapshot| snapshot.rows.len()).unwrap_or(0);
+    let available = ready_adapter(snapshot).is_some_and(|adapter| adapter.processes.is_available());
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new(format!("PROCESSES ({count})"))
+            RichText::new(process_header_text(snapshot))
                 .size(11.0)
                 .strong()
                 .color(MUTED),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .checkbox(
+            let response = ui.add_enabled(
+                available,
+                egui::Checkbox::new(
                     hogs_only,
                     RichText::new("Hogs only").size(11.5).color(MUTED),
-                )
-                .changed()
-            {
+                ),
+            );
+            if response.changed() && available {
                 actions.hogs_only = Some(*hogs_only);
             }
         });
@@ -708,23 +960,24 @@ fn draw_process_header(
 }
 
 /// Draws the batch button and returns its normal height for layout fallback.
-fn draw_hogs_button(ui: &mut Ui, snapshot: Option<&Snapshot>, actions: &mut UiActions) -> f32 {
-    let hogs: Vec<ProcessRow> = snapshot
-        .map(|snapshot| {
-            snapshot
-                .rows
-                .iter()
-                .filter(|row| is_hog(&row.name))
+fn draw_hogs_button(ui: &mut Ui, snapshot: Option<&AppSnapshot>, actions: &mut UiActions) -> f32 {
+    let rows = ready_adapter(snapshot).and_then(|adapter| adapter.processes.rows());
+    let available = rows.is_some();
+    let hogs: Vec<ProcessRow> = rows
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| is_hog(row.display_name()))
                 .cloned()
                 .collect()
         })
         .unwrap_or_default();
     let count = hogs.len();
-    let enabled = count > 0
-        && snapshot
-            .and_then(|snapshot| snapshot.error.as_ref())
-            .is_none();
-    let label = format!("Kill Background Hogs ({count})");
+    let enabled = available && count > 0;
+    let label = if available {
+        format!("Kill Background Hogs ({count})")
+    } else {
+        "Kill Background Hogs".to_string()
+    };
     let width = ui.available_width();
 
     let clicked = ui
@@ -737,15 +990,51 @@ fn draw_hogs_button(ui: &mut Ui, snapshot: Option<&Snapshot>, actions: &mut UiAc
         })
         .inner;
 
-    if clicked.clicked() {
+    if clicked.clicked() && enabled {
         actions.kill_hogs = Some(hogs);
     }
     24.0
 }
 
+fn process_unavailable_detail(reason: crate::model::UnavailableReason) -> &'static str {
+    use crate::model::UnavailableReason;
+    match reason {
+        UnavailableReason::NotImplemented => {
+            "Process-level monitoring is not available for this adapter yet."
+        }
+        UnavailableReason::CounterMissing => "Windows GPU process memory counters are unavailable.",
+        UnavailableReason::AccessDenied => "Access to GPU process counters was denied.",
+        UnavailableReason::Unsupported => {
+            "Process-level memory tracking is not supported on this system."
+        }
+        UnavailableReason::InitFailed(_) => "The process memory backend could not be initialized.",
+        UnavailableReason::DeviceRemoved => "The adapter was removed.",
+        UnavailableReason::NotApplicable => {
+            "Process-level memory tracking is not applicable for this adapter."
+        }
+        UnavailableReason::NoData => "Windows reported no process GPU memory data.",
+    }
+}
+
+fn draw_process_unavailable(ui: &mut Ui, reason: crate::model::UnavailableReason) {
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new("Process-level VRAM tracking unavailable")
+            .size(13.0)
+            .strong()
+            .color(MUTED),
+    );
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new(process_unavailable_detail(reason))
+            .size(11.5)
+            .color(MUTED),
+    );
+}
+
 fn draw_process_list(
     ui: &mut Ui,
-    snapshot: Option<&Snapshot>,
+    snapshot: Option<&AppSnapshot>,
     hogs_only: bool,
     shift: bool,
     actions: &mut UiActions,
@@ -755,33 +1044,56 @@ fn draw_process_list(
         return;
     };
 
-    if let Some(error) = &snapshot.error {
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new("GPU data unavailable")
-                .size(13.5)
-                .strong()
-                .color(RED),
-        );
-        ui.add_space(2.0);
-        ui.label(RichText::new(error).size(11.5).color(MUTED));
-        ui.add_space(2.0);
-        ui.label(
-            RichText::new("Retrying every second…")
-                .size(11.0)
-                .color(MUTED),
-        );
+    if let AppState::NoAdapters(diagnostic) = &snapshot.state {
+        ui.add_space(20.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new("No supported GPU found")
+                    .size(13.5)
+                    .strong()
+                    .color(TEXT),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(diagnostic.to_string())
+                    .size(11.0)
+                    .color(MUTED),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Retrying automatically…")
+                    .size(11.0)
+                    .color(MUTED),
+            );
+        });
         return;
     }
 
-    let visible: Vec<&ProcessRow> = snapshot
-        .rows
+    if matches!(snapshot.state, AppState::Detecting) {
+        empty_state(ui, "Detecting GPU…");
+        return;
+    }
+
+    let Some(adapter) = snapshot.primary_adapter() else {
+        empty_state(ui, "No supported GPU found");
+        return;
+    };
+
+    let rows = match &adapter.processes {
+        ProcessData::Available(rows) => rows.as_slice(),
+        ProcessData::Unavailable(reason) => {
+            draw_process_unavailable(ui, *reason);
+            return;
+        }
+    };
+
+    let visible: Vec<&ProcessRow> = rows
         .iter()
-        .filter(|row| !hogs_only || is_hog(&row.name))
+        .filter(|row| !hogs_only || is_hog(row.display_name()))
         .collect();
 
     if visible.is_empty() {
-        let message = if hogs_only && !snapshot.rows.is_empty() {
+        let message = if hogs_only && !rows.is_empty() {
             "No background hogs are using GPU VRAM right now."
         } else {
             "No processes are using GPU VRAM right now."
@@ -806,7 +1118,8 @@ fn empty_state(ui: &mut Ui, message: &str) {
 }
 
 fn draw_process_row(ui: &mut Ui, row: &ProcessRow) -> bool {
-    let hog = is_hog(&row.name);
+    let name = row.display_name();
+    let hog = is_hog(name);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
 
@@ -823,7 +1136,7 @@ fn draw_process_row(ui: &mut Ui, row: &ProcessRow) -> bool {
             );
         }
         job.append(
-            &row.name,
+            name,
             0.0,
             TextFormat {
                 font_id: FontId::proportional(13.0),
@@ -853,10 +1166,10 @@ fn draw_process_row(ui: &mut Ui, row: &ProcessRow) -> bool {
             Label::new(job),
             Align::LEFT,
         )
-        .on_hover_text(format!("{} (PID {})", row.name, row.pid));
+        .on_hover_text(format!("{name} (PID {})", row.pid));
 
-        let vram_text = monitor::format_vram_short(row.vram_bytes);
-        let vram_color = if row.vram_bytes.is_some() {
+        let vram_text = monitor::format_reading_short(row.memory);
+        let vram_color = if row.memory.is_available() {
             TEXT
         } else {
             MUTED
@@ -873,13 +1186,17 @@ fn draw_process_row(ui: &mut Ui, row: &ProcessRow) -> bool {
         )
         .on_hover_text("Dedicated GPU memory used by this process");
 
-        let response = danger_button(ui, "Kill", Vec2::new(ROW_KILL_W, 22.0), 12.0);
-        let response = if is_critical_process(&row.name) {
+        let enabled = row.can_terminate();
+        let response =
+            danger_button_enabled(ui, "Kill", Vec2::new(ROW_KILL_W, 22.0), 12.0, enabled);
+        let response = if !enabled {
+            response.on_hover_text("Process identity unavailable — termination disabled")
+        } else if is_critical_process(name) {
             response.on_hover_text("Critical Windows process — always asks for confirmation")
         } else {
             response.on_hover_text("Shift+click to skip confirmation")
         };
-        response.clicked()
+        response.clicked() && enabled
     })
     .inner
 }
@@ -911,9 +1228,20 @@ fn style_danger(ui: &mut Ui) {
 }
 
 fn danger_button(ui: &mut Ui, text: &str, min_size: Vec2, font_size: f32) -> egui::Response {
+    danger_button_enabled(ui, text, min_size, font_size, true)
+}
+
+fn danger_button_enabled(
+    ui: &mut Ui,
+    text: &str,
+    min_size: Vec2,
+    font_size: f32,
+    enabled: bool,
+) -> egui::Response {
     ui.scope(|ui| {
         style_danger(ui);
-        ui.add(
+        ui.add_enabled(
+            enabled,
             egui::Button::new(RichText::new(text).size(font_size))
                 .min_size(min_size)
                 .corner_radius(6),
@@ -922,7 +1250,40 @@ fn danger_button(ui: &mut Ui, text: &str, min_size: Vec2, font_size: f32) -> egu
     .inner
 }
 
-fn default_footer(snapshot: Option<&Snapshot>) -> FooterLine {
+fn diagnostics_text(adapter: &AdapterSnapshot) -> String {
+    adapter
+        .diagnostics
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Status messages must not unconditionally hide warning/diagnostic footer
+/// states. When the default footer is a warning, keep both messages concise in
+/// the single-line footer and combine their hover details.
+fn combine_footer(default: FooterLine, status: Option<FooterLine>) -> FooterLine {
+    let Some(status) = status else {
+        return default;
+    };
+    if default.color != AMBER {
+        return status;
+    }
+    let color = if status.color == RED { RED } else { AMBER };
+    let detail = match (status.detail.is_empty(), default.detail.is_empty()) {
+        (false, false) => format!("{}; {}", status.detail, default.detail),
+        (false, true) => status.detail,
+        (true, false) => default.detail,
+        (true, true) => String::new(),
+    };
+    FooterLine {
+        text: format!("{} · {}", status.text, default.text),
+        color,
+        detail,
+    }
+}
+
+fn default_footer(snapshot: Option<&AppSnapshot>) -> FooterLine {
     let Some(snapshot) = snapshot else {
         return FooterLine {
             text: "Starting monitor…".to_string(),
@@ -931,51 +1292,577 @@ fn default_footer(snapshot: Option<&Snapshot>) -> FooterLine {
         };
     };
 
-    if let Some(error) = &snapshot.error {
-        return FooterLine {
-            text: "GPU data unavailable · retrying every second".to_string(),
+    match &snapshot.state {
+        AppState::Detecting => FooterLine {
+            text: "Detecting GPU…".to_string(),
             color: MUTED,
-            detail: error.clone(),
-        };
-    }
+            detail: "Enumerating display adapters.".to_string(),
+        },
+        AppState::NoAdapters(diagnostic) => FooterLine {
+            text: "No supported GPU found".to_string(),
+            color: MUTED,
+            detail: diagnostic.to_string(),
+        },
+        AppState::Ready => {
+            let Some(adapter) = snapshot.primary_adapter() else {
+                return FooterLine {
+                    text: "No supported GPU found".to_string(),
+                    color: MUTED,
+                    detail: "No display adapter is available.".to_string(),
+                };
+            };
 
-    if let Some(warning) = &snapshot.warning {
-        return FooterLine {
-            text: "Per-process data limited · hover for details".to_string(),
-            color: AMBER,
-            detail: warning.clone(),
-        };
-    }
+            if let Some(reason) = adapter.primary_used().reason() {
+                let mut detail = format!(
+                    "{} unavailable: {}.",
+                    adapter.display_pool().label(),
+                    reason.label()
+                );
+                if !adapter.diagnostics.is_empty() {
+                    detail.push_str(" Diagnostics: ");
+                    detail.push_str(&diagnostics_text(adapter));
+                }
+                return FooterLine {
+                    text: "GPU memory usage unavailable · showing capacity only".to_string(),
+                    color: AMBER,
+                    detail,
+                };
+            }
 
-    let (text, detail) = match snapshot.source {
-        PerProcessSource::Nvml => (
-            "Per-process VRAM from NVML · updates every 1 s",
-            "NVML provides the per-process memory values directly.",
-        ),
-        PerProcessSource::WindowsCounters => (
-            "Per-process VRAM via Windows GPU counters · updates every 1 s",
-            "NVML does not expose per-process memory under WDDM, so values come from Windows' GPU Process Memory counters for the NVIDIA adapter.",
-        ),
-        PerProcessSource::Mixed => (
-            "Per-process VRAM from NVML + Windows counters · updates every 1 s",
-            "Some processes were reported by NVML and others by the Windows GPU Process Memory counters.",
-        ),
-        PerProcessSource::Unavailable => (
-            "Per-process VRAM unavailable",
-            "No process currently has a readable per-process VRAM value.",
-        ),
-    };
+            if let Some((used, total)) =
+                match (adapter.primary_used(), adapter.primary_capacity().total) {
+                    (Reading::Value(used), Reading::Value(total)) if used > total => {
+                        Some((used, total))
+                    }
+                    _ => None,
+                }
+            {
+                let mut detail = format!(
+                    "{} usage is {:.2} GiB above the displayed {} ({}). Usage and capacity come from different Windows/backend sources and are shown without clamping.",
+                    adapter.display_pool().label(),
+                    (used - total) as f64 / GIB_F64,
+                    adapter.primary_capacity().basis.label(),
+                    adapter.primary_capacity().basis.description(),
+                );
+                let has_diagnostics = !adapter.diagnostics.is_empty();
+                if has_diagnostics {
+                    detail.push_str(" Diagnostics: ");
+                    detail.push_str(&diagnostics_text(adapter));
+                }
+                return FooterLine {
+                    text: if has_diagnostics {
+                        "GPU usage exceeds reported capacity · GPU data limited".to_string()
+                    } else {
+                        "GPU usage exceeds reported capacity".to_string()
+                    },
+                    color: AMBER,
+                    detail,
+                };
+            }
 
-    FooterLine {
-        text: text.to_string(),
-        color: MUTED,
-        detail: detail.to_string(),
+            if !adapter.diagnostics.is_empty() {
+                return FooterLine {
+                    text: "GPU data limited · hover for details".to_string(),
+                    color: AMBER,
+                    detail: diagnostics_text(adapter),
+                };
+            }
+
+            if let Some(reason) = adapter.processes.reason() {
+                return FooterLine {
+                    text: "Per-process VRAM unavailable".to_string(),
+                    color: MUTED,
+                    detail: process_unavailable_detail(reason).to_string(),
+                };
+            }
+
+            let (text, detail) = match per_process_source(&adapter.processes) {
+                PerProcessSource::Nvml => (
+                    "Per-process VRAM from NVML · updates every 1 s",
+                    format!(
+                        "NVML provides the per-process memory values directly. Capacity shown: {} ({}).",
+                        adapter.primary_capacity().basis.label(),
+                        adapter.primary_capacity().basis.description(),
+                    ),
+                ),
+                PerProcessSource::WindowsCounters => (
+                    "Per-process VRAM via Windows GPU counters · updates every 1 s",
+                    format!(
+                        "Values come from the Windows GPU Process Memory counters for this adapter. Capacity shown: {} ({}).",
+                        adapter.primary_capacity().basis.label(),
+                        adapter.primary_capacity().basis.description(),
+                    ),
+                ),
+                PerProcessSource::Mixed => (
+                    "Per-process VRAM from NVML + Windows counters · updates every 1 s",
+                    format!(
+                        "Some processes were reported by NVML and others by the Windows GPU Process Memory counters. Capacity shown: {} ({}).",
+                        adapter.primary_capacity().basis.label(),
+                        adapter.primary_capacity().basis.description(),
+                    ),
+                ),
+                PerProcessSource::Unavailable => (
+                    "Per-process VRAM unavailable",
+                    format!(
+                        "No process currently has a readable per-process VRAM value. Capacity shown: {} ({}).",
+                        adapter.primary_capacity().basis.label(),
+                        adapter.primary_capacity().basis.description(),
+                    ),
+                ),
+            };
+
+            FooterLine {
+                text: text.to_string(),
+                color: MUTED,
+                detail,
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::{Backend, Diagnostic, DiagnosticCategory};
+    use crate::model::{
+        AdapterDescriptor, AdapterIds, AdapterLuid, AdapterTotals, AdapterTraits, Capability,
+        Capacity, MemoryModel, MemoryPool, NvmlDeviceMetadata, StableAdapterKey, UnavailableReason,
+    };
+
+    fn adapter_snapshot(
+        name: &str,
+        vendor_id: u32,
+        model: MemoryModel,
+        total: u64,
+        used: Reading<u64>,
+        processes: ProcessData,
+    ) -> AdapterSnapshot {
+        const MIB_U64: u64 = 1024 * 1024;
+        let luid = AdapterLuid::new(0, 0x14C41);
+        let traits = match model {
+            MemoryModel::Discrete => AdapterTraits {
+                is_hardware: Some(true),
+                is_integrated: Some(false),
+                has_display_output: Some(true),
+                ..Default::default()
+            },
+            MemoryModel::Unified => AdapterTraits {
+                is_hardware: Some(true),
+                is_integrated: Some(true),
+                has_display_output: Some(true),
+                ..Default::default()
+            },
+            MemoryModel::Unknown => AdapterTraits::default(),
+        };
+        let (dedicated_total, shared_total, dedicated_used, shared_used) = match model {
+            MemoryModel::Discrete => (
+                Reading::Value(total),
+                Reading::Value(0),
+                used,
+                Reading::Unavailable(UnavailableReason::NotApplicable),
+            ),
+            MemoryModel::Unified => (
+                Reading::Value(128 * MIB_U64),
+                Reading::Value(total),
+                Reading::Unavailable(UnavailableReason::NotApplicable),
+                used,
+            ),
+            MemoryModel::Unknown => (
+                Reading::Value(total),
+                Reading::Value(total.saturating_mul(2)),
+                used,
+                Reading::Unavailable(UnavailableReason::NotApplicable),
+            ),
+        };
+        let descriptor = AdapterDescriptor::new(
+            luid,
+            StableAdapterKey {
+                vendor_id,
+                device_id: 0x7480,
+                subsys_id: 0x40FA_1458,
+                name: name.to_string(),
+                occurrence_index: 0,
+            },
+            name,
+            AdapterIds {
+                vendor_id,
+                device_id: 0x7480,
+                subsys_id: 0x40FA_1458,
+                revision: 0xA1,
+            },
+            traits,
+            true,
+            AdapterTotals::new(dedicated_total, shared_total),
+        );
+        let dedicated_capacity = Capacity::dxgi_dedicated(dedicated_total);
+        let shared_capacity = Capacity::dxgi_shared(shared_total);
+        AdapterSnapshot {
+            descriptor,
+            dedicated_capacity,
+            shared_capacity,
+            nvml_device_metadata: None,
+            dedicated_used,
+            shared_used,
+            processes,
+            capabilities: Vec::<Capability>::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn header_name_never_uses_vendor_fallback() {
+        assert_eq!(header_name(None), "Detecting GPU…");
+        let diagnostic = Diagnostic::new(
+            DiagnosticCategory::Discovery,
+            "EnumAdapters1",
+            Backend::Dxgi,
+            "No adapters",
+        );
+        let no_adapters = AppSnapshot::no_adapters(diagnostic);
+        assert_eq!(header_name(Some(&no_adapters)), "No supported GPU found");
+
+        let intel = adapter_snapshot(
+            "Intel(R) UHD Graphics 770",
+            0x8086,
+            MemoryModel::Unified,
+            16 * 1024 * 1024 * 1024,
+            Reading::Value(2 * 1024 * 1024 * 1024),
+            ProcessData::Unavailable(UnavailableReason::NotImplemented),
+        );
+        let snapshot = AppSnapshot::ready(vec![intel]);
+        let name = header_name(Some(&snapshot));
+        assert_eq!(name, "Intel(R) UHD Graphics 770");
+        assert!(!name.contains("NVIDIA"));
+    }
+
+    #[test]
+    fn unavailable_usage_renders_dashes_not_zero() {
+        let total = Reading::Value(12 * 1024 * 1024 * 1024);
+        let unavailable = Reading::Unavailable(UnavailableReason::NoData);
+        assert_eq!(format_usage_reading(unavailable, total), "— / 12.0 GiB");
+        assert_eq!(usage_ratio_reading(unavailable, total), None);
+        assert_eq!(
+            format_usage_reading(Reading::Value(0), total),
+            "0.0 / 12.0 GiB"
+        );
+        assert_eq!(usage_ratio_reading(Reading::Value(0), total), Some(0.0));
+
+        let snapshot = AppSnapshot::ready(vec![adapter_snapshot(
+            "AMD Radeon RX 7700 XT",
+            0x1002,
+            MemoryModel::Discrete,
+            12 * 1024 * 1024 * 1024,
+            unavailable,
+            ProcessData::Unavailable(UnavailableReason::NotImplemented),
+        )]);
+        let footer = default_footer(Some(&snapshot));
+        assert_eq!(
+            footer.text,
+            "GPU memory usage unavailable · showing capacity only"
+        );
+        assert!(footer.detail.contains("Dedicated GPU memory unavailable"));
+        assert!(!footer.detail.contains("0.0"));
+    }
+
+    #[test]
+    fn usage_formatting_handles_below_equal_over_and_missing_readings() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let unavailable = Reading::Unavailable(UnavailableReason::NoData);
+        let capacity = Reading::Value(8 * GIB);
+
+        assert_eq!(
+            format_usage_reading(Reading::Value(3 * GIB), capacity),
+            "3.0 / 8.0 GiB"
+        );
+        assert_eq!(
+            format_usage_reading(Reading::Value(8 * GIB), capacity),
+            "8.0 / 8.0 GiB"
+        );
+        assert_eq!(
+            format_usage_reading(Reading::Value(8 * GIB + GIB / 5), capacity),
+            "8.2 / 8.0 GiB (over)"
+        );
+        assert_eq!(
+            format_usage_reading(Reading::Value(3 * GIB), unavailable),
+            "3.0 / — GiB"
+        );
+        assert_eq!(format_usage_reading(unavailable, capacity), "— / 8.0 GiB");
+        assert_eq!(format_usage_reading(unavailable, unavailable), "— / — GiB");
+
+        let ratio = usage_ratio_reading(Reading::Value(8 * GIB + GIB / 5), capacity);
+        assert!(ratio.is_some_and(|r| r > 1.0));
+        assert_eq!(percent_text(ratio, true), "103% (+3% over)");
+        assert_eq!(percent_text(Some(0.5), false), "50%");
+        assert_eq!(percent_text(None, false), "—");
+
+        let bar = usage_bar_reading(Reading::Value(8 * GIB + GIB / 5), capacity).unwrap();
+        assert!(bar.over_capacity);
+        assert_eq!(bar.fill_fraction, 1.0);
+        assert_eq!(
+            usage_bar_reading(Reading::Value(3 * GIB), unavailable),
+            None
+        );
+        assert_eq!(usage_bar_reading(unavailable, capacity), None);
+        assert_eq!(
+            usage_ratio_reading(Reading::Value(3 * GIB), unavailable),
+            None
+        );
+
+        let snapshot = AppSnapshot::ready(vec![adapter_snapshot(
+            "AMD Radeon RX 7700 XT",
+            0x1002,
+            MemoryModel::Discrete,
+            8 * GIB,
+            Reading::Value(8 * GIB + GIB / 5),
+            ProcessData::Unavailable(UnavailableReason::NotImplemented),
+        )]);
+        let footer = default_footer(Some(&snapshot));
+        assert_eq!(footer.text, "GPU usage exceeds reported capacity");
+        assert!(footer.detail.contains("without clamping"));
+        assert!(footer.detail.contains("DXGI dedicated segment"));
+    }
+
+    #[test]
+    fn unavailable_processes_never_show_zero_count_or_empty_state() {
+        let snapshot = AppSnapshot::ready(vec![adapter_snapshot(
+            "AMD Radeon RX 7700 XT",
+            0x1002,
+            MemoryModel::Discrete,
+            12 * 1024 * 1024 * 1024,
+            Reading::Value(1024),
+            ProcessData::Unavailable(UnavailableReason::NotImplemented),
+        )]);
+        let label = process_header_text(Some(&snapshot));
+        assert_eq!(label, "PROCESSES —");
+        assert!(!label.contains("(0)"));
+        assert!(!process_unavailable_detail(UnavailableReason::NotImplemented).is_empty());
+        let footer = default_footer(Some(&snapshot));
+        assert_eq!(footer.text, "Per-process VRAM unavailable");
+
+        let empty_available = AppSnapshot::ready(vec![adapter_snapshot(
+            "AMD Radeon RX 7700 XT",
+            0x1002,
+            MemoryModel::Discrete,
+            12 * 1024 * 1024 * 1024,
+            Reading::Value(1024),
+            ProcessData::Available(Vec::new()),
+        )]);
+        assert_eq!(process_header_text(Some(&empty_available)), "PROCESSES (0)");
+    }
+
+    #[test]
+    fn unified_adapter_uses_shared_pool_label_and_keeps_dedicated_info_visible() {
+        let snapshot = AppSnapshot::ready(vec![adapter_snapshot(
+            "Intel(R) UHD Graphics 770",
+            0x8086,
+            MemoryModel::Unified,
+            16 * 1024 * 1024 * 1024,
+            Reading::Value(2 * 1024 * 1024 * 1024),
+            ProcessData::Unavailable(UnavailableReason::NotImplemented),
+        )]);
+        let adapter = ready_adapter(Some(&snapshot)).unwrap();
+        assert_eq!(adapter.memory_model(), MemoryModel::Unified);
+        assert_eq!(adapter.primary_pool(), Some(MemoryPool::Shared));
+        assert_eq!(adapter.display_pool(), MemoryPool::Shared);
+        assert_eq!(
+            format_usage_reading(adapter.primary_used(), adapter.primary_total()),
+            "2.0 / 16.0 GiB"
+        );
+        let detail = header_usage_detail(adapter);
+        assert!(detail.contains("Memory model: Unified"));
+        assert!(detail.contains("Dedicated: — / 0.1 GiB"));
+        assert!(detail.contains("Shared: 2.0 / 16.0 GiB"));
+        assert!(detail.contains("DXGI dedicated segment"));
+    }
+
+    #[test]
+    fn unknown_model_shows_dedicated_info_and_nvml_metadata_semantics() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let mut snapshot = AppSnapshot::ready(vec![adapter_snapshot(
+            "Unknown Hardware GPU",
+            0x1234,
+            MemoryModel::Unknown,
+            8 * GIB,
+            Reading::Value(3 * GIB),
+            ProcessData::Unavailable(UnavailableReason::NotImplemented),
+        )]);
+        let adapter = &snapshot.adapters[0];
+        assert_eq!(adapter.memory_model(), MemoryModel::Unknown);
+        assert_eq!(adapter.primary_pool(), None);
+        assert_eq!(adapter.display_pool(), MemoryPool::Dedicated);
+        assert_eq!(
+            format_usage_reading(adapter.primary_used(), adapter.primary_total()),
+            "3.0 / 8.0 GiB"
+        );
+        let detail = header_usage_detail(adapter);
+        assert!(detail.contains("Dedicated: 3.0 / 8.0 GiB"));
+        assert!(detail.contains("Shared:"));
+        assert!(detail.contains("Memory model: Unknown"));
+
+        // NVML device total is shown as secondary metadata and never replaces
+        // the DXGI capacity used by the gauge, percentages, or overflow math.
+        let dxgi_segment = snapshot.adapters[0].descriptor.dedicated_total;
+        let nvml_total = 8 * GIB - 4 * 1024 * 1024;
+        snapshot.adapters[0].nvml_device_metadata = Some(NvmlDeviceMetadata::current(nvml_total));
+        let adapter = &snapshot.adapters[0];
+        assert_eq!(adapter.primary_total(), dxgi_segment);
+        assert_eq!(
+            format_usage_reading(adapter.primary_used(), adapter.primary_total()),
+            "3.0 / 8.0 GiB"
+        );
+        let detail = header_usage_detail(adapter);
+        assert!(detail.contains("NVML device total"));
+        assert!(detail.contains("secondary metadata"));
+        assert!(detail.contains("not used for gauge capacity"));
+        assert!(detail.contains("DXGI dedicated segment"));
+        assert!(detail.contains("[current]"));
+
+        snapshot.adapters[0].nvml_device_metadata = Some(NvmlDeviceMetadata::stale(nvml_total));
+        let detail = header_usage_detail(&snapshot.adapters[0]);
+        assert!(detail.contains("[stale]"));
+        assert!(detail.contains("latest rediscovery refresh failed"));
+
+        snapshot.adapters[0].nvml_device_metadata = Some(NvmlDeviceMetadata::unavailable());
+        let detail = header_usage_detail(&snapshot.adapters[0]);
+        assert!(detail.contains("[unavailable]"));
+        assert!(detail.contains("unavailable (no data reported)"));
+    }
+
+    #[test]
+    fn nvml_metadata_does_not_change_gauge_ratio_or_overflow_math() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+        let dxgi_total = 8 * GIB - 239 * MIB;
+        let nvml_total = 8 * GIB - 4 * MIB;
+        let used = dxgi_total + 100 * MIB;
+        let mut snapshot = AppSnapshot::ready(vec![adapter_snapshot(
+            "NVIDIA GeForce RTX 4060 Ti",
+            0x10DE,
+            MemoryModel::Discrete,
+            dxgi_total,
+            Reading::Value(used),
+            ProcessData::Unavailable(UnavailableReason::NotImplemented),
+        )]);
+        snapshot.adapters[0].nvml_device_metadata = Some(NvmlDeviceMetadata::current(nvml_total));
+        let adapter = &snapshot.adapters[0];
+        assert_eq!(adapter.primary_total(), Reading::Value(dxgi_total));
+        assert!(used > dxgi_total && used < nvml_total);
+        assert_eq!(
+            format_usage_reading(adapter.primary_used(), adapter.primary_total()),
+            format!(
+                "{:.1} / {:.1} GiB (over)",
+                used as f64 / GIB_F64,
+                dxgi_total as f64 / GIB_F64
+            )
+        );
+        let ratio = usage_ratio_reading(adapter.primary_used(), adapter.primary_total()).unwrap();
+        assert!(ratio > 1.0);
+        let bar = usage_bar_reading(adapter.primary_used(), adapter.primary_total()).unwrap();
+        assert!(bar.over_capacity);
+        let footer = default_footer(Some(&snapshot));
+        assert_eq!(footer.text, "GPU usage exceeds reported capacity");
+        assert!(footer.detail.contains("DXGI dedicated segment"));
+
+        // Missing DXGI capacity leaves the gauge unavailable even when NVML
+        // metadata has a value.
+        let mut missing_dxgi = AppSnapshot::ready(vec![adapter_snapshot(
+            "NVIDIA GeForce RTX 4060 Ti",
+            0x10DE,
+            MemoryModel::Discrete,
+            dxgi_total,
+            Reading::Value(used),
+            ProcessData::Unavailable(UnavailableReason::NotImplemented),
+        )]);
+        missing_dxgi.adapters[0].dedicated_capacity =
+            Capacity::dxgi_dedicated(Reading::Unavailable(UnavailableReason::NoData));
+        missing_dxgi.adapters[0].descriptor.dedicated_total =
+            Reading::Unavailable(UnavailableReason::NoData);
+        missing_dxgi.adapters[0].nvml_device_metadata =
+            Some(NvmlDeviceMetadata::current(nvml_total));
+        let adapter = &missing_dxgi.adapters[0];
+        assert_eq!(
+            adapter.primary_total(),
+            Reading::Unavailable(UnavailableReason::NoData)
+        );
+        assert_eq!(
+            format_usage_reading(adapter.primary_used(), adapter.primary_total()),
+            format!("{:.1} / — GiB", used as f64 / GIB_F64)
+        );
+        assert_eq!(
+            usage_ratio_reading(adapter.primary_used(), adapter.primary_total()),
+            None
+        );
+        assert_eq!(
+            usage_bar_reading(adapter.primary_used(), adapter.primary_total()),
+            None
+        );
+    }
+
+    #[test]
+    fn over_capacity_percentage_wording_is_unambiguous_for_normal_and_tiny_overages() {
+        assert_eq!(percent_text(Some(1.25), true), "125% (+25% over)");
+        assert_eq!(percent_text(Some(1.001), true), "100% of cap (over)");
+        assert_eq!(percent_text(Some(1.000_1), true), "100% of cap (over)");
+        assert_eq!(percent_text(Some(1.0), false), "100%");
+    }
+
+    #[test]
+    fn footer_shows_over_capacity_warning_and_backend_diagnostics_together() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let mut snapshot = AppSnapshot::ready(vec![adapter_snapshot(
+            "NVIDIA GeForce RTX 4060 Ti",
+            0x10DE,
+            MemoryModel::Discrete,
+            8 * GIB,
+            Reading::Value(8 * GIB + GIB / 5),
+            ProcessData::Unavailable(UnavailableReason::NotImplemented),
+        )]);
+        let diagnostic = Diagnostic::new(
+            DiagnosticCategory::Driver,
+            "nvmlDeviceGetMemoryInfo",
+            Backend::Nvml,
+            "NVML device total refresh failed",
+        );
+        snapshot.adapters[0].diagnostics.push(diagnostic);
+        let footer = default_footer(Some(&snapshot));
+        assert!(footer.text.contains("GPU usage exceeds reported capacity"));
+        assert!(footer.text.contains("GPU data limited"));
+        assert!(footer.detail.contains("without clamping"));
+        assert!(footer.detail.contains("DXGI dedicated segment"));
+        assert!(footer.detail.contains("Diagnostics:"));
+        assert!(footer.detail.contains("NVML device total refresh failed"));
+    }
+
+    #[test]
+    fn status_message_does_not_hide_over_capacity_warning_in_footer() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let mut snapshot = AppSnapshot::ready(vec![adapter_snapshot(
+            "NVIDIA GeForce RTX 4060 Ti",
+            0x10DE,
+            MemoryModel::Discrete,
+            8 * GIB,
+            Reading::Value(8 * GIB + GIB / 5),
+            ProcessData::Unavailable(UnavailableReason::NotImplemented),
+        )]);
+        snapshot.adapters[0].diagnostics.push(Diagnostic::new(
+            DiagnosticCategory::Driver,
+            "nvmlDeviceGetMemoryInfo",
+            Backend::Nvml,
+            "NVML device total refresh failed",
+        ));
+        let status = FooterLine {
+            text: "Killed chrome.exe (42)".to_string(),
+            color: GREEN,
+            detail: "Terminated chrome.exe (PID 42)".to_string(),
+        };
+
+        let footer = combine_footer(default_footer(Some(&snapshot)), Some(status));
+        assert!(footer.text.contains("Killed chrome.exe (42)"));
+        assert!(footer.text.contains("GPU usage exceeds reported capacity"));
+        assert!(footer.text.contains("GPU data limited"));
+        assert!(footer.detail.contains("Terminated chrome.exe (PID 42)"));
+        assert!(footer.detail.contains("NVML device total refresh failed"));
+    }
 
     #[test]
     fn confirmation_policy_protects_critical_processes() {

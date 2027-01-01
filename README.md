@@ -8,7 +8,7 @@
 
 [![Latest Release](https://img.shields.io/github/v/release/Tkerim9510/vram-monitor)](https://github.com/Tkerim9510/vram-monitor/releases/latest)
 
-VRAM Monitor shows total and per-process GPU memory across Windows GPUs (NVIDIA, AMD, and Intel) with a vendor-neutral adapter model and guarded process-termination controls. It compiles to a single portable Windows executable (~5.2 MiB) with no installer, no console window, no Electron/WebView/.NET/Python runtime, no `nvidia-smi.exe` subprocess, and no telemetry or network activity.
+VRAM Monitor shows adapter-wide GPU memory usage across Windows GPUs (NVIDIA, AMD, and Intel) with a vendor-neutral adapter model, plus a per-process GPU memory list for the primary NVIDIA adapter, and guarded process-termination controls. It compiles to a single portable Windows executable (~5.2 MiB) with no installer, no console window, no Electron/WebView/.NET/Python runtime, no `nvidia-smi.exe` subprocess, and no telemetry or network activity.
 
 ## Download
 
@@ -47,7 +47,7 @@ The older `v0.1.0` release predates the checksum, license assets, and release-wo
 - Application version shown in the window title and embedded with product name and copyright in the executable's Windows version metadata.
 - Header showing GPU name, memory model badge, `used / total GiB`, percentage, and a color-coded usage bar (green `< 60%`, amber `60–85%`, red `> 85%`).
 - Clear over-capacity formatting (e.g., `125% (+25% over)`, or `100% of cap (over)` for tiny overages that round to 100%).
-- Per-process GPU memory list sorted descending, with `N/A` entries placed last.
+- Per-process GPU memory list (primary NVIDIA adapter only) sorted descending, with `N/A` entries placed last.
 - Hover a truncated row for the full executable name and PID; hover the footer for backend source, warnings, or error details (active status messages never hide M4 diagnostics).
 - **Kill** button per row with a confirmation dialog (`Shift+Click` skips confirmation for ordinary processes only).
 - **Hogs only** filter and **Kill Background Hogs (N)** batch action targeting `chrome.exe`, `msedge.exe`, `discord.exe`, `steamwebhelper.exe`, and `spotify.exe`.
@@ -65,7 +65,7 @@ The older `v0.1.0` release predates the checksum, license assets, and release-wo
 
 1. Download `vram-monitor.exe` (or build it from source) and place it anywhere you like.
 2. Double-click to run—no installer or console window is opened.
-3. Review total GPU memory at the top and per-process VRAM below (updates every second).
+3. Review total GPU memory at the top and, for the primary NVIDIA adapter, per-process VRAM below (updates every second).
 4. Click **Kill** on a row and confirm. Hold **Shift** while clicking to skip confirmation for ordinary processes.
 5. Toggle **Hogs only** to show only the five tracked background-hog executables, or click **Kill Background Hogs (N)** to review and terminate them together.
 6. Toggle **Always on top** (current session only) or **Start with Windows** (persisted in your per-user `Run` key).
@@ -98,42 +98,72 @@ Some processes (elevated services, protected system processes, or games with ant
 
 ## VRAM measurement methodology
 
-A single background worker thread polls once per second, publishes the newest snapshot, and requests a UI repaint.
+A single background worker thread polls once per second, publishes the newest snapshot, and requests a UI repaint. DXGI adapter discovery runs at startup and is rediscovered periodically (every 30 seconds or when a device change is detected); adapter metadata is cached between rediscoveries.
 
 | Data | Source |
 | --- | --- |
-| Adapter discovery & capacity | DXGI (`CreateDXGIFactory1` → `EnumAdapters1`) + optional dynamic DXCore traits (`LoadLibraryExW`) |
-| GPU memory usage & per-process VRAM | Windows PDH (`\GPU Adapter Memory(*)` / `\GPU Process Memory(*)`) filtered by adapter LUID |
-| Optional NVIDIA metadata | NVML (`nvml-wrapper`), only when matched by PCI identity on the active primary adapter |
-| Executable names & start times | `sysinfo`, refreshing only the PIDs returned by GPU queries |
+| Adapter inventory, LUIDs, names, PCI IDs | DXGI (`CreateDXGIFactory1` → `EnumAdapters1` → `GetDesc1`) |
+| Hardware/integrated/indirect/virtual traits | DXCore (`IsHardware`, `IsIntegrated`, `IsDetachable`, loaded dynamically when available) and D3DKMT `KMTQAITYPE_ADAPTERTYPE` when supported |
+| Display-output presence | DXGI `IDXGIAdapter::EnumOutputs(0)` |
+| Dedicated/shared adapter usage | Windows PDH `\GPU Adapter Memory(*)\Dedicated Usage` and `Shared Usage`, matched by LUID |
+| Dedicated/shared capacity | DXGI `DedicatedVideoMemory` / `SharedSystemMemory` for every vendor; the gauge, percentages, and overflow math use only this DXGI capacity |
+| Secondary NVIDIA device metadata | NVML `memory_info().total`, refreshed only at rediscovery boundaries and labeled `current`, `stale`, or `unavailable`; shown separately and never used as gauge capacity |
+| Per-process VRAM (primary NVIDIA adapter) | NVML `usedGpuMemory` when available; otherwise Windows PDH `\GPU Process Memory(*)\Dedicated Usage` |
+| Executable names & start times | `sysinfo`, refreshing only the PIDs returned by GPU queries (only on the primary adapter's process path) |
 | Per-user autostart setting | Windows Registry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`) |
 | Verified termination | Win32 `OpenProcess`, `GetProcessTimes`, `TerminateProcess` |
 
-### Memory-model contract
+### Adapter selection policy
 
-VRAM Monitor selects the primary gauge pool explicitly based on the adapter's memory model:
+The default adapter is chosen by an explicit, deterministic policy, not by DXGI enumeration order or largest memory: confirmed physical hardware is preferred over paravirtualized or unknown adapters, then discrete adapters over unknown and integrated memory models; ties prefer an adapter with a display output, then a stable identity key.
 
-- **`MemoryModel::Discrete`:** primary gauge uses PDH **dedicated** usage + DXGI `DedicatedVideoMemory`.
-- **`MemoryModel::Unified`:** primary gauge uses PDH **shared** usage + DXGI `SharedSystemMemory`.
-- **`MemoryModel::Unknown`:** preserves valid dedicated readings without silently substituting shared or NVML capacity.
+Software, indirect-display, and explicitly non-render adapters identified by documented native signals are skipped and recorded rather than treated as primary hardware: DXGI `DXGI_ADAPTER_FLAG_SOFTWARE` plus DXCore `IsHardware == false` for software adapters; D3DKMT `ADAPTERTYPE_SOFTWARE_DEVICE` and `ADAPTERTYPE_INDIRECT_DISPLAY_DEVICE` for the respective device types; and D3DKMT render-support/compute-only bits for non-render devices. Legitimate paravirtualized render adapters (such as GPU-P) remain in the inventory and are deprioritized behind physical hardware rather than hidden. All discovered supported adapters remain in the internal inventory; the compact window shows only the selected primary adapter and does not provide a selector yet.
+
+Remote-session detection, indirect-display detection, and software-adapter detection are separate concepts. `DXGI_ADAPTER_FLAG_REMOTE` is reserved and always zero, so it is not used. Windows does not expose a documented, reliable per-adapter "remote" property; session-level signals such as `SM_REMOTESESSION` only say the process is in an RDP session and do not identify a particular adapter as remote. Such session state is not used to exclude adapters, so a usable rendering adapter exposed in an RDP session remains available. Only the documented software, indirect-display, and non-render traits above filter the inventory.
+
+Memory models are classified from explicit adapter characteristics (DXCore `IsIntegrated`/D3DKMT hybrid bits, with an explicit zero-dedicated-pool fallback when those are unavailable). They are never inferred from the ratio of shared to dedicated capacity. If the model cannot be established reliably, the UI labels it **Unknown** and still shows valid dedicated/shared readings; capacity and usage are never fabricated.
+
+### Capacity and usage semantics
+
+The header shows `used / capacity` for the pool selected by the adapter's memory model, with the source documented in hover text:
+
+- **Discrete (`MemoryModel::Discrete`):** the primary gauge uses PDH `Dedicated Usage` with DXGI `DedicatedVideoMemory`, the usable dedicated capacity of the WDDM dedicated segments. It excludes driver/firmware-reserved memory; shared capacity is DXGI `SharedSystemMemory`, a maximum sharing limit rather than reserved memory.
+- **Unified (`MemoryModel::Unified`, integrated GPUs):** the primary gauge uses PDH `Shared Usage` with DXGI `SharedSystemMemory`. Dedicated usage/capacity remain visible in the hover text when available.
+- **Unknown (`MemoryModel::Unknown`):** valid dedicated readings are preserved and shown; if DXGI dedicated capacity is unavailable, the primary gauge shows capacity as unavailable (`—`) rather than silently substituting shared memory, NVML, or another source.
+- **Secondary NVIDIA device metadata:** NVML `memory_info().total` is the total device memory reported by NVIDIA, including memory reserved by the driver/firmware for system use. It is shown separately in the header hover text with its source and freshness, and is never used for the gauge, percentages, or overflow math. It is refreshed only at the low-frequency rediscovery boundaries (every 30 seconds or on device changes), keyed to the exact adapter identity (LUID plus vendor/device/subsystem IDs), and discarded on any primary-adapter identity change. A failed refresh marks the retained value `stale` with a diagnostic; with no prior value it is `unavailable`.
+- **Usage:** PDH `Dedicated Usage` / `Shared Usage` are adapter-wide Windows accounting counters across all processes. They come from a different source than the capacity values and can transiently exceed the displayed capacity. Used-greater-than-capacity readings are shown explicitly as `(over)`, with an unambiguous percentage such as `125% (+25% over)` or `100% of cap (over)` for tiny overages, with a full red hatched bar, and in the footer instead of being clamped. Unavailable readings are shown as `—` and remain distinct from `0`. The footer can show an over-capacity warning and active backend diagnostics at the same time.
+
+### NVML and WDDM fallback
+
+On Windows Display Driver Model (WDDM) drivers—including consumer GeForce cards—NVML reports per-process memory as `NVML_VALUE_NOT_AVAILABLE`. When any process value is unavailable (or NVML returns an empty list), VRAM Monitor falls back to Windows' own GPU performance counters:
+
+1. DXGI discovery selects the primary adapter using the policy above and records its LUID; all hardware adapters stay in the inventory.
+2. PDH queries `\GPU Process Memory(*)\Dedicated Usage` as raw large values.
+3. Instance names (`pid_<pid>_luid_0x<high>_0x<low>_phys_<n>`) are filtered to the matching LUID, and multiple entries for the same PID are summed.
 
 The `AdapterCapacity` capability flag reports availability strictly for the pool selected by the primary gauge.
 
-### Rediscovery and NVML safety
+If NVML fails to initialize for the primary NVIDIA adapter, the worker retries at rediscovery boundaries and the UI displays **GPU memory usage unavailable · showing capacity only** where applicable. NVML device-total metadata remains explicitly `unavailable` or `stale` (with a diagnostic) rather than pretending an old reading was just verified. If both NVML and PDH fail to provide a process's VRAM, its row shows `N/A`. If the PDH fallback cannot be opened, the footer shows **Per-process VRAM via Windows GPU counters** or **Per-process VRAM unavailable** with details on hover.
 
 - Forced rediscovery triggered by unknown PDH LUIDs is gated: it runs only when the set of unknown LUIDs changes and respects `REDISCOVER_INTERVAL`.
 - On every rediscovery boundary, the cached NVML `device_index` is re-validated against the current primary adapter's PCI IDs. On mismatch or unavailability, cached NVML metadata is invalidated to `Unavailable` rather than attributing another GPU's data.
 - Paravirtualized render adapters are preserved when physical hardware is absent.
 
-Values closely match Task Manager's GPU memory columns, though minor differences are expected because each tool samples counters at slightly different moments.
+Values represent **dedicated** GPU memory. They closely match Task Manager's per-process "Dedicated GPU memory" column, though minor differences are expected because each tool samples counters at slightly different moments.
 
 If a backend cannot provide a value, the UI reports it as unavailable (`N/A` per row or diagnostic footer details on hover) rather than showing fabricated or mismatched data.
 
 ## Known limitations & validation status
 
+- **Per-process monitoring is wired only for the primary NVIDIA adapter** in this build (NVML plus PDH fallback). AMD and Intel adapter capacity/usage paths are vendor-neutral and do not call NVML, but their per-process monitoring is not implemented yet.
 - **Windows 10/11 x64** only; requires an OpenGL 3.3-capable driver.
 - **Hardware validation status:** Verified live on Windows with **NVIDIA GeForce RTX 4060 Ti** + **Intel UHD 770**. **Not yet validated on real AMD hardware** (e.g., RX 7700 XT), **RDP / GPU-P** sessions, **driver reset / hotplug**, or **Windows environments missing `dxcore.dll`**.
 - The `PROCESSES (N)` count in the header always reflects the total number of rows, regardless of the **Hogs only** filter.
+- The compact UI shows only the selected primary adapter; there is no adapter selector yet. Other discovered hardware adapters remain in the internal model.
+- The primary gauge follows the memory model: discrete adapters use PDH dedicated usage with the DXGI WDDM dedicated segment, unified/integrated adapters use PDH shared usage with the DXGI shared system memory limit, and unknown models preserve valid dedicated readings without silently substituting shared memory. NVML device total (which includes reserved memory) is shown only as secondary NVIDIA metadata with current/stale/unavailable freshness. These sources are not interchangeable. PDH usage can still exceed the displayed capacity due to different accounting/instantaneous sampling; it is shown explicitly rather than clamped.
+- Reliable documented per-adapter remote/RDP detection is not available (`DXGI_ADAPTER_FLAG_REMOTE` is reserved and always zero), so adapters are not excluded based on remote-session state; software, indirect-display, and non-render signals are separate documented checks.
+- Unknown adapter characteristics are labeled **Unknown** instead of guessing; integrated/discrete classification depends on DXCore/D3DKMT properties being available. DXCore is loaded dynamically and optional, so startup falls back to DXGI/D3DKMT when it is unavailable.
+- If NVML initializes but a later device-total refresh fails (for example during a driver reset), the previous value is retained and clearly marked `stale` with a diagnostic until the next rediscovery refresh succeeds; failed NVML initialization is marked `unavailable` and retried at rediscovery boundaries.
 - The release executable is **unsigned** (see SmartScreen notice above).
 - No system tray mode, auto-updater, or multi-GPU selector.
 
