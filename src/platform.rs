@@ -2,6 +2,7 @@
 //! `Run` registry entry used for "Start with Windows".
 
 use std::fmt;
+use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, FILETIME, HANDLE, WAIT_FAILED, WAIT_OBJECT_0,
@@ -12,6 +13,7 @@ use windows::Win32::System::Registry::{
     REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
+use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
@@ -76,6 +78,26 @@ fn win32_code(error: &windows::core::Error) -> u32 {
 fn filetime_to_unix_seconds(time: FILETIME) -> u64 {
     let ticks = ((time.dwHighDateTime as u64) << 32) | time.dwLowDateTime as u64;
     (ticks / 10_000_000).saturating_sub(WINDOWS_TO_UNIX_EPOCH_SECONDS)
+}
+
+/// Returns the Windows directory (for example `C:\Windows`) from
+/// `GetWindowsDirectoryW`, queried once per process lifetime.
+pub fn windows_directory() -> &'static str {
+    static WINDOWS_DIRECTORY: OnceLock<String> = OnceLock::new();
+    WINDOWS_DIRECTORY
+        .get_or_init(|| {
+            let needed = unsafe { GetWindowsDirectoryW(None) } as usize;
+            if needed == 0 {
+                return String::new();
+            }
+            let mut buffer = vec![0u16; needed + 1];
+            let written = unsafe { GetWindowsDirectoryW(Some(&mut buffer)) } as usize;
+            if written == 0 || written >= buffer.len() {
+                return String::new();
+            }
+            String::from_utf16_lossy(&buffer[..written])
+        })
+        .as_str()
 }
 
 /// Forcibly terminates `pid`, but only if it is still the same process that

@@ -706,24 +706,217 @@ pub enum PerProcessSource {
     Unavailable,
 }
 
+/// Process names that are always protected from termination, regardless of
+/// their executable path. Matched by base file name, case-insensitively.
+pub const PROTECTED_WINDOWS_EXECUTABLES: [&str; 7] = [
+    "dwm.exe",
+    "csrss.exe",
+    "wininit.exe",
+    "services.exe",
+    "lsass.exe",
+    "winlogon.exe",
+    "smss.exe",
+];
+
+/// Returns the base executable name in lowercase.
+pub fn normalize_exe_name(name: &str) -> String {
+    name.rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase()
+}
+
+pub fn is_protected_process_name(name: &str) -> bool {
+    let base = normalize_exe_name(name);
+    PROTECTED_WINDOWS_EXECUTABLES.contains(&base.as_str())
+}
+
+/// Where a process executable lives relative to the Windows directory.
+/// Classification is purely lexical and never touches the filesystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessLocation {
+    /// Path normalized successfully and lies inside the Windows directory.
+    WindowsDirectory,
+    /// Path normalized successfully and lies outside the Windows directory.
+    OutsideWindowsDirectory,
+    /// The executable path is unavailable or cannot be normalized.
+    Unavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NormalizedWindowsPath {
+    root: String,
+    segments: Vec<String>,
+}
+
+fn normalize_segments<'a>(parts: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut segments = Vec::new();
+    for part in parts {
+        match part {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            _ => segments.push(part.to_ascii_lowercase()),
+        }
+    }
+    segments
+}
+
+fn normalize_windows_path(raw: &str) -> Option<NormalizedWindowsPath> {
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let mut path = raw.replace('/', "\\");
+    if let Some(rest) = path.strip_prefix(r"\??\") {
+        path = rest.to_string();
+    }
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        path = if rest
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC\\"))
+        {
+            format!(r"\\{}", &rest[4..])
+        } else {
+            rest.to_string()
+        };
+    }
+
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        let root = format!("{}:", (bytes[0] as char).to_ascii_lowercase());
+        let segments = normalize_segments(path[2..].split('\\'));
+        return Some(NormalizedWindowsPath { root, segments });
+    }
+
+    if let Some(rest) = path.strip_prefix(r"\\") {
+        let parts: Vec<&str> = rest.split('\\').filter(|part| !part.is_empty()).collect();
+        if parts.len() < 2 {
+            return None;
+        }
+        let server = parts[0];
+        let share = parts[1];
+        if matches!(server, "." | "..") || matches!(share, "." | "..") {
+            return None;
+        }
+        let root = format!(
+            r"\\{}\{}",
+            server.to_ascii_lowercase(),
+            share.to_ascii_lowercase()
+        );
+        let segments = normalize_segments(parts[2..].iter().copied());
+        return Some(NormalizedWindowsPath { root, segments });
+    }
+
+    None
+}
+
+fn is_inside_windows_directory(
+    path: &NormalizedWindowsPath,
+    windows_directory: &NormalizedWindowsPath,
+) -> bool {
+    path.root == windows_directory.root
+        && path.segments.len() >= windows_directory.segments.len()
+        && path.segments[..windows_directory.segments.len()] == windows_directory.segments
+}
+
+pub fn classify_process_path(path: Option<&str>, windows_directory: &str) -> ProcessLocation {
+    let Some(windows_directory) = normalize_windows_path(windows_directory) else {
+        return ProcessLocation::Unavailable;
+    };
+    let Some(path) = path.and_then(normalize_windows_path) else {
+        return ProcessLocation::Unavailable;
+    };
+    if is_inside_windows_directory(&path, &windows_directory) {
+        ProcessLocation::WindowsDirectory
+    } else {
+        ProcessLocation::OutsideWindowsDirectory
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessRow {
     pub pid: u32,
     pub name: Option<String>,
+    pub path: Option<String>,
     pub start_time: Option<u64>,
     pub memory: Reading<u64>,
     pub source: Option<Source>,
 }
 
 impl ProcessRow {
-    /// Termination requires both a process name and creation time so the
-    /// existing PID + start-time identity check can be enforced.
-    pub const fn can_terminate(&self) -> bool {
-        self.name.is_some() && self.start_time.is_some()
+    pub fn is_protected(&self) -> bool {
+        self.name.as_deref().is_some_and(is_protected_process_name)
+    }
+
+    pub fn location(&self, windows_directory: &str) -> ProcessLocation {
+        classify_process_path(self.path.as_deref(), windows_directory)
+    }
+
+    /// Processes in the "Windows" aggregate: executable path inside the
+    /// Windows directory, or a protected process name whose path is unavailable.
+    pub fn in_windows_group(&self, windows_directory: &str) -> bool {
+        match self.location(windows_directory) {
+            ProcessLocation::WindowsDirectory => true,
+            ProcessLocation::Unavailable => self.is_protected(),
+            ProcessLocation::OutsideWindowsDirectory => false,
+        }
+    }
+
+    /// System processes and protected names always require confirmation.
+    pub fn requires_kill_confirmation(&self, windows_directory: &str) -> bool {
+        self.is_protected() || self.in_windows_group(windows_directory)
+    }
+
+    /// Termination requires a process name, creation time, and a name that is
+    /// not one of the protected Windows executables.
+    pub fn can_terminate(&self) -> bool {
+        self.name.is_some() && self.start_time.is_some() && !self.is_protected()
+    }
+
+    /// Batch actions (Kill Background Hogs) exclude every process that is
+    /// protected or belongs to the Windows group.
+    pub fn can_mass_terminate(&self, windows_directory: &str) -> bool {
+        self.can_terminate() && !self.in_windows_group(windows_directory)
     }
 
     pub fn display_name(&self) -> &str {
         self.name.as_deref().unwrap_or("unknown")
+    }
+}
+
+/// Aggregate per-process GPU memory for a process group. Unavailable readings
+/// are counted separately and are never added as zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessMemoryAggregate {
+    Complete(u64),
+    Partial { known: u64, missing: usize },
+    Unavailable { missing: usize },
+}
+
+/// Sums process memory readings, preserving incomplete and fully unavailable
+/// states. No filesystem or UI state is involved.
+pub fn sum_process_memory<'a>(
+    rows: impl IntoIterator<Item = &'a ProcessRow>,
+) -> ProcessMemoryAggregate {
+    let mut known = 0u64;
+    let mut known_count = 0usize;
+    let mut missing = 0usize;
+    for row in rows {
+        match row.memory {
+            Reading::Value(bytes) => {
+                known = known.saturating_add(bytes);
+                known_count += 1;
+            }
+            Reading::Unavailable(_) => missing += 1,
+        }
+    }
+    if missing == 0 {
+        ProcessMemoryAggregate::Complete(known)
+    } else if known_count == 0 {
+        ProcessMemoryAggregate::Unavailable { missing }
+    } else {
+        ProcessMemoryAggregate::Partial { known, missing }
     }
 }
 
@@ -2308,6 +2501,7 @@ mod tests {
         let row = ProcessRow {
             pid: 42,
             name: Some("game.exe".to_string()),
+            path: Some(r"C:\Games\game.exe".to_string()),
             start_time: Some(123),
             memory: Reading::Value(0),
             source: Some(Source::PdhProcessMemory),
@@ -2316,6 +2510,7 @@ mod tests {
         let missing_identity = ProcessRow {
             pid: 43,
             name: None,
+            path: None,
             start_time: None,
             memory: Reading::Unavailable(UnavailableReason::NoData),
             source: None,
@@ -2325,6 +2520,234 @@ mod tests {
         assert_eq!(
             per_process_source(&ProcessData::Available(vec![row])),
             PerProcessSource::WindowsCounters
+        );
+    }
+
+    fn process_row(pid: u32, name: &str, path: Option<&str>, memory: Reading<u64>) -> ProcessRow {
+        ProcessRow {
+            pid,
+            name: Some(name.to_string()),
+            path: path.map(str::to_string),
+            start_time: Some(100),
+            memory,
+            source: None,
+        }
+    }
+
+    #[test]
+    fn normalizes_paths_and_checks_windows_directory_component_boundary() {
+        const WINDOWS: &str = r"C:\Windows";
+        assert_eq!(
+            classify_process_path(Some(r"C:\Windows\System32\svchost.exe"), WINDOWS),
+            ProcessLocation::WindowsDirectory
+        );
+        assert_eq!(
+            classify_process_path(Some(r"c:/WINDOWS/System32/./svchost.exe"), WINDOWS),
+            ProcessLocation::WindowsDirectory
+        );
+        assert_eq!(
+            classify_process_path(Some(r"\\?\C:\Windows\System32\svchost.exe"), WINDOWS),
+            ProcessLocation::WindowsDirectory
+        );
+        assert_eq!(
+            classify_process_path(Some(r"C:\Windows\System32\..\explorer.exe"), WINDOWS),
+            ProcessLocation::WindowsDirectory
+        );
+        assert_eq!(
+            classify_process_path(Some(r"C:\Windows\System32\..\..\Temp\app.exe"), WINDOWS),
+            ProcessLocation::OutsideWindowsDirectory
+        );
+        assert_eq!(
+            classify_process_path(Some(r"C:\Windows.old\explorer.exe"), WINDOWS),
+            ProcessLocation::OutsideWindowsDirectory
+        );
+        assert_eq!(
+            classify_process_path(Some(r"C:\Windows2\explorer.exe"), WINDOWS),
+            ProcessLocation::OutsideWindowsDirectory
+        );
+        assert_eq!(
+            classify_process_path(Some(r"D:\Windows\System32\svchost.exe"), WINDOWS),
+            ProcessLocation::OutsideWindowsDirectory
+        );
+        assert_eq!(
+            classify_process_path(
+                Some(r"\\?\UNC\server\share\Windows\System32\svchost.exe"),
+                r"\\server\share\Windows"
+            ),
+            ProcessLocation::WindowsDirectory
+        );
+        assert_eq!(
+            classify_process_path(None, WINDOWS),
+            ProcessLocation::Unavailable
+        );
+        assert_eq!(
+            classify_process_path(Some(""), WINDOWS),
+            ProcessLocation::Unavailable
+        );
+        assert_eq!(
+            classify_process_path(Some(r"relative\app.exe"), WINDOWS),
+            ProcessLocation::Unavailable
+        );
+        assert_eq!(
+            classify_process_path(Some(r"C:\Windows\System32\app.exe"), ""),
+            ProcessLocation::Unavailable
+        );
+    }
+
+    #[test]
+    fn protected_names_are_never_terminable_and_only_join_windows_group_when_inside_or_unknown() {
+        const WINDOWS: &str = r"C:\Windows";
+        for name in PROTECTED_WINDOWS_EXECUTABLES {
+            let unavailable = process_row(
+                10,
+                &name.to_ascii_uppercase(),
+                None,
+                Reading::Unavailable(UnavailableReason::NoData),
+            );
+            assert!(unavailable.is_protected());
+            assert_eq!(unavailable.location(WINDOWS), ProcessLocation::Unavailable);
+            assert!(unavailable.in_windows_group(WINDOWS));
+            assert!(unavailable.requires_kill_confirmation(WINDOWS));
+            assert!(!unavailable.can_terminate());
+            assert!(!unavailable.can_mass_terminate(WINDOWS));
+
+            let in_windows = process_row(
+                11,
+                name,
+                Some(r"C:\Windows\System32\driver.exe"),
+                Reading::Value(1),
+            );
+            assert!(in_windows.is_protected());
+            assert!(in_windows.in_windows_group(WINDOWS));
+            assert!(!in_windows.can_terminate());
+            assert!(!in_windows.can_mass_terminate(WINDOWS));
+
+            // A protected name outside Windows is not part of the "Windows"
+            // aggregate, but it is still protected from every termination.
+            let outside = process_row(12, name, Some(r"C:\Temp\driver.exe"), Reading::Value(1));
+            assert!(outside.is_protected());
+            assert_eq!(
+                outside.location(WINDOWS),
+                ProcessLocation::OutsideWindowsDirectory
+            );
+            assert!(!outside.in_windows_group(WINDOWS));
+            assert!(outside.requires_kill_confirmation(WINDOWS));
+            assert!(!outside.can_terminate());
+            assert!(!outside.can_mass_terminate(WINDOWS));
+        }
+    }
+
+    #[test]
+    fn explorer_is_classified_by_path_not_by_name() {
+        const WINDOWS: &str = r"C:\Windows";
+        let unknown_path = process_row(
+            1,
+            "explorer.exe",
+            None,
+            Reading::Unavailable(UnavailableReason::NoData),
+        );
+        assert!(!unknown_path.is_protected());
+        assert_eq!(unknown_path.location(WINDOWS), ProcessLocation::Unavailable);
+        assert!(!unknown_path.in_windows_group(WINDOWS));
+        assert!(!unknown_path.requires_kill_confirmation(WINDOWS));
+        assert!(unknown_path.can_terminate());
+        assert!(unknown_path.can_mass_terminate(WINDOWS));
+
+        let windows_path = process_row(
+            2,
+            "explorer.exe",
+            Some(r"C:\Windows\explorer.exe"),
+            Reading::Value(1),
+        );
+        assert!(windows_path.in_windows_group(WINDOWS));
+        assert!(windows_path.requires_kill_confirmation(WINDOWS));
+        assert!(windows_path.can_terminate());
+        assert!(!windows_path.can_mass_terminate(WINDOWS));
+
+        let outside = process_row(
+            3,
+            "explorer.exe",
+            Some(r"C:\Apps\explorer.exe"),
+            Reading::Value(1),
+        );
+        assert_eq!(
+            outside.location(WINDOWS),
+            ProcessLocation::OutsideWindowsDirectory
+        );
+        assert!(!outside.in_windows_group(WINDOWS));
+        assert!(!outside.requires_kill_confirmation(WINDOWS));
+        assert!(outside.can_mass_terminate(WINDOWS));
+
+        let mut missing_identity =
+            process_row(4, "app.exe", Some(r"C:\Apps\app.exe"), Reading::Value(1));
+        missing_identity.start_time = None;
+        assert!(!missing_identity.can_terminate());
+        assert!(!missing_identity.can_mass_terminate(WINDOWS));
+    }
+
+    #[test]
+    fn process_memory_aggregate_does_not_count_unavailable_as_zero() {
+        let complete = [
+            process_row(1, "a.exe", None, Reading::Value(100)),
+            process_row(2, "b.exe", None, Reading::Value(200)),
+        ];
+        assert_eq!(
+            sum_process_memory(complete.iter()),
+            ProcessMemoryAggregate::Complete(300)
+        );
+        assert_eq!(sum_process_memory([]), ProcessMemoryAggregate::Complete(0));
+
+        let partial = [
+            process_row(1, "a.exe", None, Reading::Value(100)),
+            process_row(
+                2,
+                "b.exe",
+                None,
+                Reading::Unavailable(UnavailableReason::NoData),
+            ),
+        ];
+        assert_eq!(
+            sum_process_memory(partial.iter()),
+            ProcessMemoryAggregate::Partial {
+                known: 100,
+                missing: 1
+            }
+        );
+
+        let zero_plus_missing = [
+            process_row(1, "a.exe", None, Reading::Value(0)),
+            process_row(
+                2,
+                "b.exe",
+                None,
+                Reading::Unavailable(UnavailableReason::NoData),
+            ),
+        ];
+        assert_eq!(
+            sum_process_memory(zero_plus_missing.iter()),
+            ProcessMemoryAggregate::Partial {
+                known: 0,
+                missing: 1
+            }
+        );
+
+        let unavailable = [
+            process_row(
+                1,
+                "a.exe",
+                None,
+                Reading::Unavailable(UnavailableReason::NoData),
+            ),
+            process_row(
+                2,
+                "b.exe",
+                None,
+                Reading::Unavailable(UnavailableReason::NoData),
+            ),
+        ];
+        assert_eq!(
+            sum_process_memory(unavailable.iter()),
+            ProcessMemoryAggregate::Unavailable { missing: 2 }
         );
     }
 }
