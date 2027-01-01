@@ -1,6 +1,7 @@
 # VRAM Monitor
 
 **A lightweight, native Windows VRAM monitor built entirely in Rust.**
+<img width="382" height="452" alt="image" src="https://github.com/user-attachments/assets/00a55f18-efed-4575-95c3-b293920ac99e" />
 
 *Small footprint. Full visibility.*
 
